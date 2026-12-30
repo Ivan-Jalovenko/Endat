@@ -1,507 +1,501 @@
+PROJECT — Extend existing EnDat 2.1 Linux simulation with EnDat 2.2 functionality
 1. Project context
-I am developing a bachelor's thesis project implementing the EnDat communication protocol for the TMS320F28379D microcontroller.
+I am developing a bachelor's thesis involving implementation of the EnDat communication protocol for the TMS320F28379D microcontroller.
 
-Before implementing communication on physical hardware, I want to develop a Linux-based simulation using POSIX shared memory and semaphores.
+The current development stage is a deterministic Linux-based simulation using two independent processes, POSIX shared memory and two process-shared semaphores.
 
-The packing and unpacking layer has already been implemented and tested. Your task is to implement the transportation layer and simulated encoder, integrating them with the existing implementation.
+The existing EnDat 2.1 simulation has been implemented and tested successfully.
+
+Your task is to extend the existing project with selected EnDat 2.2 functionality while maintaining backward compatibility.
 
 The main development priorities are:
-- Simplicity.
-- Readability.
+- Correct protocol behavior.
+- Simple and understandable C code.
 - Deterministic execution.
-- Ease of debugging.
-- Preparation for future hardware implementation.
-- Understanding the implementation from an educational perspective.
-Avoid unnecessary abstractions and premature optimization.
-2. Existing implementation
-Inspect the existing project files before making changes.
-File	Responsibility
-endat_pack.c	Packing, unpacking and CRC calculation
-endat_pack.h	Protocol constants, structures and enumerations
-endat_transport.h	Transportation data structure
-test_endat.c	Existing regression tests
-Preserve the existing packing and unpacking implementation wherever possible.
+- Preservation of existing functionality.
+- Minimal architectural complexity.
+- Independent master and encoder operation.
+- Future migration to embedded hardware.
+2. Existing project
+Inspect all existing project files before modifying anything.
+Makefile
+main.c
+simulation.h
+encoder.c
+endat_pack.c
+endat_pack.h
+endat_transport.c
+endat_transport.h
+tests/test_endat.c
+tests/test_transport.c
 
-The following functions already exist:
-endat_status_e endat_pack(
-    const endat_packet_t *packet,
-    endat_transport_t *request);
+The existing implementation provides:
+- Packing and unpacking.
+- CRC calculation.
+- Bit-by-bit communication.
+- Encoder simulation.
+- Parameter memory simulation.
+- POSIX shared memory.
+- Deterministic semaphore synchronization.
+- Manual stepping.
+- Quiet execution.
+- Automated regression tests.
+Run the existing test suite before making changes and establish the baseline behavior.
+3. Documentation
+Consult the supplied HEIDENHAIN and Texas Instruments EnDat documentation.
 
-endat_status_e endat_unpack(
-    endat_packet_t *packet,
-    const endat_transport_t *response);
+Relevant documents include:
+- HEIDENHAIN — The EnDat 2.2 Bidirectional Interface for Position Encoders.
+- Texas Instruments — EnDat 2.2 Absolute Encoder Master Interface Reference Design for C2000 MCUs.
+- Texas Instruments — EnDat Protocol Design.
+Verify protocol-specific field lengths, ordering, CRC coverage, MRS behavior, acknowledgement sequences and command supplement formats before implementing them.
 
-endat_crc_status_e endat_calculate_crc(
-    uint64_t payload,
-    uint16_t nbits,
-    uint16_t *crc);
+When the available documentation does not establish a particular behavior, document the uncertainty and distinguish simulation assumptions from verified protocol requirements.
 
-Reuse these functions.
+Do not silently invent protocol details.
+4. Supported commands
+Preserve the following existing commands.
+Command	Value
+ENDAT_CMD_TX_POSITION	0x07
+ENDAT_CMD_SELECT_MEMORY	0x0E
+ENDAT_CMD_RX_PARAMETERS	0x1C
+ENDAT_CMD_TX_PARAMETERS	0x23
+Implement the following additional commands.
+Command	Value
+ENDAT_CMD_TX_POSITION_WITH_INFO	0x38
+ENDAT_CMD_TX_POSITION_SELECT_MEMORY	0x09
+ENDAT_CMD_TX_POSITION_RX_PARAMETERS	0x1B
+ENDAT_CMD_TX_POSITION_TX_PARAMETERS	0x24
+Reuse the existing command enumeration.
 
-If missing, introduce the following member into endat_transport_t:
+Other EnDat commands remain outside this development stage.
+5. Preserve simulation architecture
+Continue using:
+- One master process.
+- One encoder process.
+- fork().
+- POSIX shared memory.
+- encoder_step semaphore.
+- step_complete semaphore.
+- Individual DATA bit transmission.
+- One completed synchronization cycle per logical clock.
+Preserve the existing master-controlled execution mechanism.
+
+Keep the shared memory representation limited to communication-line information and synchronization resources.
+
+The encoder must independently decode commands received through individual transmitted bits.
+
+Avoid introducing additional processes, clock generators, threads or synchronization frameworks.
+6. Transportation structure
+Preserve the existing scalar representation of fields.
+uint32_t tx_command;
+uint32_t tx_supplement;
+
+uint64_t rx_response;
+uint32_t rx_add_info1;
+uint32_t rx_add_info2;
+
+Preserve:
+uint16_t tx_command_nbits;
+uint16_t tx_supplement_nbits;
+uint16_t rx_response_nbits;
 uint16_t rx_expected_nbits;
 
-Populate it inside endat_pack() according to the expected response length.
+Introduce the following members if required:
+bool add_info1_expected;
+bool add_info2_expected;
 
-Maintain the distinction between:
-- rx_expected_nbits — expected number of received bits.
-- rx_response_nbits — actual number of received bits.
-3. Supported commands
-Implement transportation and encoder simulation for the following EnDat 2.1 commands.
-Command	Hex	TX bits	RX bits
-ENDAT_CMD_TX_POSITION	0x07	6	42
-ENDAT_CMD_SELECT_MEMORY	0x0E	30	30
-ENDAT_CMD_RX_PARAMETERS	0x1C	30	30
-ENDAT_CMD_TX_PARAMETERS	0x23	30	30
-The existing encoder configuration uses:
+Maintain the existing additional information presence indicators and control enumerations.
+
+Use the following conventions:
+- rx_expected_nbits represents the expected main response length.
+- rx_response_nbits represents the actual captured main response length.
+- Additional information blocks use independent 30-bit fields.
+- Expected flags describe the planned reception.
+- Present flags describe completely captured blocks.
+- Decoded packet presence flags should indicate successfully validated information.
+- All encoded scalar fields are right-aligned.
+- Transmission begins with the highest meaningful stored bit.
+Preserve meaningful field lengths independently from physical storage capacity.
+7. Persistent additional information configuration
+Introduce a simple persistent configuration structure similar to:
+typedef struct {
+    bool add_info1_enabled;
+    bool add_info2_enabled;
+
+    uint16_t add_info1_mrs;
+    uint16_t add_info2_mrs;
+} endat_ai_config_t;
+
+Maintain separate configuration instances in the master and encoder processes.
+
+The master determines the expected communication layout from its configuration.
+
+The encoder independently determines which information to transmit from the MRS commands it has actually received.
+
+Initialize both additional information channels as disabled.
+
+Configuration must persist across successful transactions and be reset when starting a new simulation session.
+
+Preserve the existing control enumeration:
+typedef enum {
+    ENDAT_AI_DISABLE   = -1,
+    ENDAT_AI_NO_CHANGE =  0,
+    ENDAT_AI_ENABLE    =  1
+} endat_ai_control_e;
+
+Keep configuration requests separate from active configuration.
+
+Ensure that configuration changes are applied at the correct protocol-defined point.
+
+A command supplement transmitted after a position response must not retroactively modify that response.
+
+Handle failed transactions and uncertain configuration state explicitly.
+8. Additional information selection
+Use the existing MRS enumeration after verifying its definitions against the documentation.
+
+Initially support the following representative functions.
+MRS	Function
+0x40	AI1 NOP
+0x41	AI1 diagnosis
+0x45	AI1 memory acknowledgement LSB
+0x46	AI1 memory acknowledgement MSB
+0x47	AI1 MRS acknowledgement
+0x4C	AI1 temperature 1
+0x4F	Disable AI1
+0x50	AI2 NOP
+0x51	AI2 commutation
+0x52	AI2 acceleration
+0x5F	Disable AI2
+NOP selections must produce their documented additional information blocks.
+
+Distinguish ordinary parameter memory selection from additional information configuration.
+
+Support independent enabling and disabling of both channels.
+
+An operation affecting one channel must preserve the other channel's configuration wherever required by the protocol.
+
+Use deterministic simulated values for diagnostic and sensor data.
+
+Document the simulated values and their encoding.
+9. EnDat 2.2 position response
+The current simulated encoder has:
 #define ENDAT_SINGLE_TURN_BITS 19U
 #define ENDAT_MULTI_TURN_BITS  16U
-#define ENDAT_POSITION_BITS    35U
-#define ENDAT_CRC_BITS          5U
 
-Reuse existing constants instead of duplicating them.
+The EnDat 2.2 main position response contains:
+Field	Width
+Start	1
+F1	1
+F2	1
+Single-turn	19
+Multiturn	16
+CRC	5
+Total main response length is 43 bits.
 
-EnDat 2.2 functionality will be implemented in a later development stage.
-4. Simulation architecture
-Implement two independent Linux processes.
-Master process
-Responsible for:
-- Creating shared memory.
-- Initializing semaphores.
-- Creating the encoder process using fork().
-- Preparing commands using the existing packing function.
-- Controlling communication progression.
-- Transmitting individual bits.
-- Receiving individual bits.
-- Printing communication information.
-- Calling the existing unpacking function.
-- Terminating the encoder process.
-- Cleaning up Linux IPC resources.
-Encoder process
-Responsible for:
-- Waiting for authorization from the master.
-- Receiving individual command bits.
-- Decoding received commands.
-- Generating simulated encoder data.
-- Calculating CRC.
-- Transmitting individual response bits.
-- Maintaining simulated encoder memory.
-- Terminating cleanly when requested.
-Use one executable that creates both processes.
+Implement separate constants for EnDat 2.1 and EnDat 2.2 position response lengths.
 
-The encoder must independently decode the command from received bits. It must not access the master's packet or transport structure to determine which command was transmitted.
-5. Communication architecture
-Use POSIX mechanisms:
-- shm_open()
-- ftruncate()
-- mmap()
-- fork()
-- sem_init()
-- sem_wait()
-- sem_post()
-- sem_destroy()
-- waitpid()
-- munmap()
-- shm_unlink()
-Use two unnamed, process-shared POSIX semaphores initialized inside shared memory.
+Preserve the existing EnDat 2.1 response length of 42 bits.
 
-The expected architecture is:
-#chatgpt-mermaid-_r_uo_{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,Segoe UI,Helvetica,Apple Color Emoji,Arial,sans-serif,Segoe UI Emoji,Segoe UI Symbol;font-size:16px;fill:rgb(237, 237, 237);}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#chatgpt-mermaid-_r_uo_ .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-_r_uo_ .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-_r_uo_ .error-icon{fill:rgb(48, 48, 48);}#chatgpt-mermaid-_r_uo_ .error-text{fill:rgb(237, 237, 237);stroke:rgb(237, 237, 237);}#chatgpt-mermaid-_r_uo_ .edge-thickness-normal{stroke-width:1px;}#chatgpt-mermaid-_r_uo_ .edge-thickness-thick{stroke-width:3.5px;}#chatgpt-mermaid-_r_uo_ .edge-pattern-solid{stroke-dasharray:0;}#chatgpt-mermaid-_r_uo_ .edge-thickness-invisible{stroke-width:0;fill:none;}#chatgpt-mermaid-_r_uo_ .edge-pattern-dashed{stroke-dasharray:3;}#chatgpt-mermaid-_r_uo_ .edge-pattern-dotted{stroke-dasharray:2;}#chatgpt-mermaid-_r_uo_ .marker{fill:rgb(175, 175, 175);stroke:rgb(175, 175, 175);}#chatgpt-mermaid-_r_uo_ .marker.cross{stroke:rgb(175, 175, 175);}#chatgpt-mermaid-_r_uo_ svg{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,Segoe UI,Helvetica,Apple Color Emoji,Arial,sans-serif,Segoe UI Emoji,Segoe UI Symbol;font-size:16px;}#chatgpt-mermaid-_r_uo_ p{margin:0;}#chatgpt-mermaid-_r_uo_ .label{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,Segoe UI,Helvetica,Apple Color Emoji,Arial,sans-serif,Segoe UI Emoji,Segoe UI Symbol;color:rgb(237, 237, 237);}#chatgpt-mermaid-_r_uo_ .cluster-label text{fill:rgb(237, 237, 237);}#chatgpt-mermaid-_r_uo_ .cluster-label span{color:rgb(237, 237, 237);}#chatgpt-mermaid-_r_uo_ .cluster-label span p{background-color:transparent;}#chatgpt-mermaid-_r_uo_ .label text,#chatgpt-mermaid-_r_uo_ span{fill:rgb(237, 237, 237);color:rgb(237, 237, 237);}#chatgpt-mermaid-_r_uo_ .node rect,#chatgpt-mermaid-_r_uo_ .node circle,#chatgpt-mermaid-_r_uo_ .node ellipse,#chatgpt-mermaid-_r_uo_ .node polygon,#chatgpt-mermaid-_r_uo_ .node path{fill:rgb(9, 23, 44);stroke:rgb(31, 78, 148);stroke-width:1px;}#chatgpt-mermaid-_r_uo_ .rough-node .label text,#chatgpt-mermaid-_r_uo_ .node .label text,#chatgpt-mermaid-_r_uo_ .image-shape .label,#chatgpt-mermaid-_r_uo_ .icon-shape .label{text-anchor:middle;}#chatgpt-mermaid-_r_uo_ .node .katex path{fill:#000;stroke:#000;stroke-width:1px;}#chatgpt-mermaid-_r_uo_ .rough-node .label,#chatgpt-mermaid-_r_uo_ .node .label,#chatgpt-mermaid-_r_uo_ .image-shape .label,#chatgpt-mermaid-_r_uo_ .icon-shape .label{text-align:center;}#chatgpt-mermaid-_r_uo_ .node.clickable{cursor:pointer;}#chatgpt-mermaid-_r_uo_ .root .anchor path{fill:rgb(175, 175, 175)!important;stroke-width:0;stroke:rgb(175, 175, 175);}#chatgpt-mermaid-_r_uo_ .arrowheadPath{fill:rgb(175, 175, 175);}#chatgpt-mermaid-_r_uo_ .edgePath .path{stroke:rgb(175, 175, 175);stroke-width:1px;}#chatgpt-mermaid-_r_uo_ .flowchart-link{stroke:rgb(175, 175, 175);fill:none;}#chatgpt-mermaid-_r_uo_ .edgeLabel{background-color:rgb(0, 0, 0);text-align:center;}#chatgpt-mermaid-_r_uo_ .edgeLabel p{background-color:rgb(0, 0, 0);}#chatgpt-mermaid-_r_uo_ .edgeLabel rect{opacity:0.5;background-color:rgb(0, 0, 0);fill:rgb(0, 0, 0);}#chatgpt-mermaid-_r_uo_ .labelBkg{background-color:rgba(0, 0, 0, 0.5);}#chatgpt-mermaid-_r_uo_ .cluster rect{fill:rgb(48, 48, 48);stroke:rgba(255, 255, 255, 0.15);stroke-width:1px;}#chatgpt-mermaid-_r_uo_ .cluster text{fill:rgb(237, 237, 237);}#chatgpt-mermaid-_r_uo_ .cluster span{color:rgb(237, 237, 237);}#chatgpt-mermaid-_r_uo_ div.mermaidTooltip{position:absolute;text-align:center;max-width:200px;padding:2px;font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,Segoe UI,Helvetica,Apple Color Emoji,Arial,sans-serif,Segoe UI Emoji,Segoe UI Symbol;font-size:12px;background:rgb(48, 48, 48);border:1px solid rgba(255, 255, 255, 0.15);border-radius:2px;pointer-events:none;z-index:100;}#chatgpt-mermaid-_r_uo_ .flowchartTitleText{text-anchor:middle;font-size:18px;fill:rgb(237, 237, 237);}#chatgpt-mermaid-_r_uo_ rect.text{fill:none;stroke-width:0;}#chatgpt-mermaid-_r_uo_ .icon-shape,#chatgpt-mermaid-_r_uo_ .image-shape{background-color:rgb(0, 0, 0);text-align:center;}#chatgpt-mermaid-_r_uo_ .icon-shape p,#chatgpt-mermaid-_r_uo_ .image-shape p{background-color:rgb(0, 0, 0);padding:2px;}#chatgpt-mermaid-_r_uo_ .icon-shape .label rect,#chatgpt-mermaid-_r_uo_ .image-shape .label rect{opacity:0.5;background-color:rgb(0, 0, 0);fill:rgb(0, 0, 0);}#chatgpt-mermaid-_r_uo_ .label-icon{display:inline-block;height:1em;overflow:visible;vertical-align:-0.125em;}#chatgpt-mermaid-_r_uo_ .node .label-icon path{fill:currentColor;stroke:revert;stroke-width:revert;}#chatgpt-mermaid-_r_uo_ .node .neo-node{stroke:rgb(31, 78, 148);}#chatgpt-mermaid-_r_uo_ [data-look="neo"].node rect,#chatgpt-mermaid-_r_uo_ [data-look="neo"].cluster rect,#chatgpt-mermaid-_r_uo_ [data-look="neo"].node polygon{stroke:url(#chatgpt-mermaid-_r_uo_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-_r_uo_ [data-look="neo"].swimlane.cluster rect{filter:none;}#chatgpt-mermaid-_r_uo_ [data-look="neo"].node path{stroke:url(#chatgpt-mermaid-_r_uo_-gradient);stroke-width:1px;}#chatgpt-mermaid-_r_uo_ [data-look="neo"].node .outer-path{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-_r_uo_ [data-look="neo"].node .neo-line path{stroke:rgb(31, 78, 148);filter:none;}#chatgpt-mermaid-_r_uo_ [data-look="neo"].node circle{stroke:url(#chatgpt-mermaid-_r_uo_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-_r_uo_ [data-look="neo"].node circle .state-start{fill:#000000;}#chatgpt-mermaid-_r_uo_ [data-look="neo"].icon-shape .icon{fill:url(#chatgpt-mermaid-_r_uo_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-_r_uo_ [data-look="neo"].icon-shape .icon-neo path{stroke:url(#chatgpt-mermaid-_r_uo_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-_r_uo_ .node text{font-size:14px;font-weight:600;letter-spacing:normal;fill:rgb(153, 206, 255);}#chatgpt-mermaid-_r_uo_ .edgeLabels text{font-size:13px;font-weight:600;letter-spacing:-0.08px;fill:rgb(153, 206, 255);}#chatgpt-mermaid-_r_uo_ .node tspan[font-weight="normal"],#chatgpt-mermaid-_r_uo_ .edgeLabels tspan[font-weight="normal"]{font-weight:600;}#chatgpt-mermaid-_r_uo_ .edgeLabel .label rect{opacity:1;rx:13px;ry:13px;fill:rgb(0, 14, 26);stroke:rgb(26, 62, 95);stroke-width:1px;}#chatgpt-mermaid-_r_uo_ .node rect,#chatgpt-mermaid-_r_uo_ .node circle,#chatgpt-mermaid-_r_uo_ .node ellipse,#chatgpt-mermaid-_r_uo_ .node polygon,#chatgpt-mermaid-_r_uo_ .node path{fill:rgb(0, 40, 77);stroke:rgba(255, 255, 255, 0.1);stroke-width:1px;}#chatgpt-mermaid-_r_uo_ .node rect{rx:16px;ry:16px;}#chatgpt-mermaid-_r_uo_ .mermaid-decision .label-container{fill:rgb(0, 14, 26);stroke:rgb(26, 62, 95);stroke-dasharray:2px,2px;}#chatgpt-mermaid-_r_uo_ .edgePaths .flowchart-link{stroke:rgb(175, 175, 175);stroke-width:1px;stroke-linecap:round;stroke-linejoin:round;}#chatgpt-mermaid-_r_uo_ .marker{fill:rgb(175, 175, 175);stroke:rgb(175, 175, 175);}#chatgpt-mermaid-_r_uo_ :root{--mermaid-font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,Segoe UI,Helvetica,Apple Color Emoji,Arial,sans-serif,Segoe UI Emoji,Segoe UI Symbol;}Master processEncoder processPOSIX shared memoryConsole loggingRead and write DATARead and write DATAencoder_stepstep_complete
+Implement the correct F1 and F2 wire polarity according to the documentation.
 
+Clearly document whether the decoded error fields represent raw wire levels or normalized logical error conditions.
 
+Preserve LSB-first position transmission.
 
+Reuse existing CRC calculation with the appropriate protected payload.
+10. Additional information block format
+Each additional information block occupies 30 bits.
 
-6. Shared memory structure
-Use a structure similar to the following:
-typedef struct {
-    /* Simulated physical DATA line */
-    bool data;
+Implement the documented field layout.
+Field	Width
+Leading LOW bit	1
+WRN	1
+RM	1
+BUSY	1
+Information identifier	5
+Address or data	8
+Data	8
+CRC	5
+Reuse the existing endat_add_info_t structure.
 
-    /* Communication direction */
-    bool master_transmitting;
+Each additional information block requires independent CRC calculation and verification.
 
-    /* Process synchronization */
-    sem_t encoder_step;
-    sem_t step_complete;
+The leading LOW bit and transmitted CRC are excluded from its protected payload.
 
-    /* Simulation termination */
-    bool shutdown;
+Verify the documented bit ordering and identifier encoding.
 
-} endat_shared_t;
+Support the following communication layouts:
+AI1	AI2	Reception order
+Disabled	Disabled	Position
+Enabled	Disabled	Position, AI1
+Disabled	Enabled	Position, AI2
+Enabled	Enabled	Position, AI2, AI1
+The leading LOW bit of an additional information block must be captured as part of that block.
+11. Transportation layer refactoring
+Refactor the existing transmission and reception loops into reusable private functions where practical.
 
-Minor changes are permitted when technically necessary. Explain any changes.
+For example:
+static endat_status_e transmit_bits(
+    uint32_t field,
+    uint16_t nbits);
 
-Shared memory should contain communication-line information and synchronization resources.
+static endat_status_e receive_bits(
+    uint64_t *field,
+    uint16_t nbits);
 
-Do not place complete endat_packet_t or endat_transport_t instances inside shared memory.
+Use local variables and safe conversion when receiving 30-bit fields into uint32_t.
 
-Each process should maintain its own private variables, counters and transmission buffers.
-7. Clock and deterministic execution
-There is no physical clock generator during this development stage.
-
-The master controls a logical clock through semaphore synchronization.
-
-One completed synchronization cycle represents one simulated clock period.
-sem_post(&shared->encoder_step);
-sem_wait(&shared->step_complete);
-
-clock_count++;
-
-The encoder executes exactly one communication operation per synchronization cycle.
-
-The master must wait until the encoder completes its operation before advancing to the next bit.
-
-Do not introduce:
-- A separate PWM process.
-- Python scripts.
-- Pipes.
-- Physical clock frequencies.
-- Artificial timing delays.
-- SPI peripherals.
-- GPIO operations.
-- Additional threads.
-The simulation should run as quickly as synchronization permits.
-
-Provide an optional manual stepping mode in which pressing Enter advances the simulation by one logical clock period.
-8. Master transmission implementation
-Implement a public transportation function:
+Preserve the public interface:
 endat_status_e endat_transfer(
     endat_transport_t *transport);
 
-Use the existing transportation structure.
+The general transportation sequence should be equivalent to:
+transmit_command();
 
-All meaningful fields are right-aligned.
+receive_main_response();
 
-During transmission, the master sends the highest meaningful bit first.
+if (add_info2_expected)
+    receive_add_info2();
 
-For example:
-transport->tx_command = 0x07;
-transport->tx_command_nbits = 6;
+if (add_info1_expected)
+    receive_add_info1();
 
-The transmitted sequence must be:
-000111
+if (tx_supplement_nbits > 0)
+    transmit_supplement();
 
-The basic transmission logic should be equivalent to:
-shared->master_transmitting = true;
+Apply this sequence according to the actual supported response layout of each command.
 
-for (uint16_t i = transport->tx_command_nbits;
-     i > 0;
-     i--)
-{
-    shared->data =
-        (transport->tx_command >> (i - 1U)) & 1U;
+Preserve cumulative transaction clock counting across all phases.
 
-    sem_post(&shared->encoder_step);
-    sem_wait(&shared->step_complete);
+Validate all lengths before performing shifts or accessing fields.
 
-    clock_count++;
+Validate that encoded command bits are consistent with command metadata before ordinary transmission.
 
-    /* Log current transmission */
-}
+Preserve explicit malformed-wire testing through a controlled test mechanism if necessary.
+12. Encoder state machine
+Extend the encoder implementation to support multiple communication phases.
 
-Implement appropriate error handling around the Linux synchronization operations.
+Use a simple enumeration similar to:
+typedef enum {
+    ENDAT_ENCODER_RX_COMMAND,
+    ENDAT_ENCODER_TX_POSITION,
+    ENDAT_ENCODER_TX_PARAMETER,
+    ENDAT_ENCODER_TX_AI2,
+    ENDAT_ENCODER_TX_AI1,
+    ENDAT_ENCODER_RX_SUPPLEMENT
+} endat_encoder_state_e;
 
-Keep the transmission loop simple and understandable.
-9. Master reception implementation
-After transmitting all meaningful request bits, the master changes communication direction.
-shared->master_transmitting = false;
+The encoder must independently maintain:
+- Current communication state.
+- Received command.
+- Received command bit count.
+- Expected command length.
+- Main response.
+- Additional information 1.
+- Additional information 2.
+- Command supplement.
+- Current additional information configuration.
+- Selected memory range.
+- Persistent parameter memory.
+- Pending parameter operations where required.
+One semaphore authorization must process exactly one communication bit.
 
-transport->rx_response = 0;
-transport->rx_response_nbits = 0;
+Avoid constructing a combined 103-bit integer.
 
-The master then authorizes the encoder to transmit one response bit per logical clock period.
+Use the existing scalar field approach and transition between response blocks using counters and explicit states.
 
-The basic reception logic should be equivalent to:
-for (uint16_t i = 0;
-     i < transport->rx_expected_nbits;
-     i++)
-{
-    sem_post(&shared->encoder_step);
-    sem_wait(&shared->step_complete);
+Reset transaction-specific state after completing each exchange.
 
-    transport->rx_response =
-        (transport->rx_response << 1U)
-        | shared->data;
+Preserve persistent encoder configuration and parameter memory.
+13. Command supplement handling
+Implement command supplements for:
+ENDAT_CMD_TX_POSITION_SELECT_MEMORY
+ENDAT_CMD_TX_POSITION_RX_PARAMETERS
+ENDAT_CMD_TX_POSITION_TX_PARAMETERS
 
-    transport->rx_response_nbits++;
+Each transaction must begin with the appropriate six-bit mode command.
 
-    clock_count++;
+The encoder then transmits the protocol-defined position response and applicable additional information.
 
-    /* Log current reception */
-}
+The master subsequently transmits the required command supplement.
 
-Validate field lengths before transmission and reception to prevent invalid shifts and storage overflow.
+Verify the exact supplement format for each command from the available documentation.
 
-After successful reception, pass the completed transportation structure to endat_unpack().
-10. Encoder implementation
-The encoder should operate approximately as follows:
-while (true)
-{
-    sem_wait(&shared->encoder_step);
+Include all meaningful supplement framing required by the protocol.
 
-    if (shared->shutdown)
-        break;
+Exclude hardware-specific FIFO alignment and arbitrary padding from the logical bit count.
 
-    if (shared->master_transmitting)
-    {
-        encoder_receive_bit(shared->data);
-    }
-    else
-    {
-        shared->data = encoder_transmit_bit();
-    }
+Document the distinction between meaningful supplement bits and omitted physical timing periods.
 
-    sem_post(&shared->step_complete);
-}
+Implement parameter read/write acknowledgement using the documented additional information mechanism.
 
-The encoder should maintain private information such as:
-uint32_t received_command;
-uint16_t received_bits;
+Do not assume that a parameter operation can acknowledge information before the corresponding supplement has been received.
 
-uint64_t response;
-uint16_t response_nbits;
-uint16_t transmitted_bits;
+Reuse existing parameter memory wherever possible.
+14. Error handling
+Preserve existing error handling.
 
-The encoder must:
-1. Collect the first six command bits.
-2. Determine which command was received.
-3. Determine whether another 24 request bits are expected.
-4. Collect any remaining address and parameter bits.
-5. Prepare the appropriate response.
-6. Transmit the response one bit at a time.
-7. Reset its transaction state after completing transmission.
-Persistent encoder memory must remain available between transactions.
+Extend it where required to distinguish:
+- Invalid EnDat 2.2 main response length.
+- Invalid additional information length.
+- Invalid additional information leading bit.
+- Main position CRC mismatch.
+- AI1 CRC mismatch.
+- AI2 CRC mismatch.
+- Invalid command supplement.
+- Unsupported MRS selection.
+- Unexpected communication phase.
+- Failed synchronization.
+- Inconsistent command metadata.
+Ensure that failed transactions cannot expose stale information from previous successful transactions as valid.
 
-Avoid implementing a complicated generic state machine. Simple counters, conditional statements and small functions are sufficient.
-11. Encoder response generation
-11.1. Transmit position
-Generate random position information within the following ranges.
-Field	Minimum	Maximum
-Single-turn	0	524287
-Multiturn	0	65535
-Use a configurable or fixed random seed to allow reproducible testing.
+Keep the error handling understandable and avoid unnecessary duplication.
+15. Console output
+Preserve normal, quiet and manual stepping modes.
 
-Construct the response in transmission order.
-Field	Width	Transmission order
-Start bit	1	Logical 1
-F1	1	Initially 0
-Single-turn position	19	LSB first
-Multiturn position	16	LSB first
-CRC	5	MSB first
-Total response length is 42 bits.
+Extend the communication trace to display the active communication phase.
 
-Use the existing CRC calculation function.
-
-The CRC calculation must include F1 and all 35 position bits in their wire order. Exclude the start bit and CRC itself.
-11.2. Select memory
-Decode the received MRS code and store the selected simulated memory range.
-
-Generate a response containing:
-- Start bit.
-- Eight-bit MRS acknowledgement.
-- Sixteen-bit filler.
-- Five-bit CRC.
-Total response length is 30 bits.
-11.3. Receive parameters
-Decode the address and parameter transmitted by the master.
-
-Store the parameter in simulated encoder memory.
-
-Generate an acknowledgement containing the received address and parameter value, including the correct CRC.
-11.4. Transmit parameters
-Decode the requested address.
-
-Read the corresponding value from simulated encoder memory.
-
-Generate a response containing:
-- Start bit.
-- Eight-bit address.
-- Sixteen-bit parameter value.
-- Five-bit CRC.
-Use a simple simulated memory representation. Document any assumptions regarding supported memory ranges and initial values.
-
-The goal is to verify communication behavior with the existing implementation. Complete manufacturer-specific memory emulation is outside the current scope.
-12. Simplifications for this development stage
-The following protocol features are intentionally postponed:
-- Initial opening clock periods.
-- Turnaround clock periods.
-- Blank or spacer bits.
-- Encoder calculation delays.
-- Waiting for a delayed start bit.
-- Electrical transmitter-enable behavior.
-- Rising and falling clock-edge simulation.
-- Propagation-delay compensation.
-- Recovery times.
-- EnDat 2.2 additional information.
-- Command supplements.
-The encoder should provide its start bit immediately on the first receive clock.
-
-The expected number of logical clock periods is therefore:
-Command	TX	RX	Total
-Transmit position	6	42	48
-Select memory	30	30	60
-Receive parameters	30	30	60
-Transmit parameters	30	30	60
-13. Console monitoring
-All normal console output should be handled by the master process.
-
-Provide a readable communication trace similar to:
-=================================================
-             EnDat Linux Simulation
-=================================================
-
-Command      : ENDAT_CMD_TX_POSITION
-TX length    : 6
-RX expected  : 42
-
-CLOCK   TRANSMITTER   DATA   TX_COUNT   RX_COUNT
--------------------------------------------------
-1       MASTER         0        1          0
-2       MASTER         0        2          0
-3       MASTER         0        3          0
-4       MASTER         1        4          0
-5       MASTER         1        5          0
-6       MASTER         1        6          0
--------------------------------------------------
-7       ENCODER        1        6          1
-8       ENCODER        0        6          2
-9       ENCODER        1        6          3
+Example:
+CLOCK    TRANSMITTER    PHASE          DATA
+------------------------------------------------
+1        MASTER         COMMAND        1
+2        MASTER         COMMAND        1
+3        MASTER         COMMAND        1
+4        MASTER         COMMAND        0
+5        MASTER         COMMAND        0
+6        MASTER         COMMAND        0
+7        ENCODER        POSITION       1
+8        ENCODER        POSITION       0
 ...
-48      ENCODER        0        6         42
--------------------------------------------------
+50       ENCODER        AI2            0
+...
+80       ENCODER        AI1            0
+...
 
-TX field       : ...
-RX field       : ...
-Received bits  : 42
+After each transaction, display:
+- Command name.
+- Raw transmitted fields.
+- Raw received fields.
+- Number of transmitted and received bits.
+- Total logical clock count.
+- Decoded position.
+- F1 and F2.
+- Additional information configuration.
+- Decoded additional information.
+- Individual CRC verification results.
+- Final transaction status.
+Keep all normal console printing inside the master process.
+16. Required testing
+Preserve existing EnDat 2.1 regression tests, adapting tests that explicitly assume only four supported commands.
 
-Single-turn    : ...
-Multiturn      : ...
-Error flag     : ...
-CRC            : ...
-Status         : ENDAT_OK
+Add EnDat 2.2 packing and unpacking tests.
 
-Print each bit after the corresponding synchronization cycle has completed.
+Verify:
+- Position response without additional information.
+- AI1 only.
+- AI2 only.
+- AI1 and AI2 simultaneously.
+- Correct reception order.
+- Minimum and maximum positions.
+- F1 and F2 interpretation.
+- Additional information field extraction.
+- Position CRC corruption.
+- AI1 CRC corruption.
+- AI2 CRC corruption.
+- Invalid leading bits.
+- Invalid lengths.
+- Configuration persistence.
+- Independent channel disabling.
+- NOP selections.
+- Command supplements.
+- Parameter write followed by parameter read.
+- Switching between EnDat 2.1 and 2.2 commands.
+- Repeated communication without stale state.
+- Clean process termination.
+For ENDAT_CMD_TX_POSITION_WITH_INFO, verify the following logical clock counts.
+Configuration	Expected clocks
+No additional information	49
+AI1 only	79
+AI2 only	79
+AI1 and AI2	109
+These counts exclude physical timing and spacer periods.
 
-Support disabling per-bit logging for automated tests and repeated communication.
-14. Project organization
-Use the following suggested project structure.
-project/
-├── main.c
-├── endat_pack.c
-├── endat_pack.h
-├── endat_transport.c
-├── endat_transport.h
-├── encoder.c
-├── simulation.h
-├── test_endat.c
-├── test_transport.c
-└── Makefile
+For commands with supplements, calculate and test the expected logical clock counts using the verified supplement lengths.
 
-File	Responsibility
-main.c	Application, process creation and cleanup
-endat_pack.c	Existing packing, unpacking and CRC
-endat_pack.h	Existing protocol definitions
-endat_transport.c	Master bit transmission and reception
-endat_transport.h	Transportation structure and API
-encoder.c	Simulated encoder implementation
-simulation.h	Linux IPC definitions and simulation declarations
-test_endat.c	Existing regression tests
-test_transport.c	New communication integration tests
-Makefile	Compilation and execution
-Keep Linux-specific dependencies out of the packing implementation.
-15. Error handling
-Implement basic error handling for:
-- Null pointers.
-- Unsupported commands.
-- Invalid transmission lengths.
-- Invalid reception lengths.
-- Shared memory initialization failures.
-- Semaphore initialization failures.
-- Failed process creation.
-- Interrupted semaphore operations.
-- Unexpected encoder termination.
-- Failed communication synchronization.
-Prevent indefinite blocking if the encoder terminates unexpectedly.
+Include at least 1,000 consecutive mixed successful transactions.
 
-Use POSIX semaphore timeouts for detecting stalled communication where appropriate. These are software safeguards and should remain independent of simulated EnDat timing.
+Use independent expected values and fixed reference vectors wherever practical.
 
-Support clean termination and release all allocated IPC resources.
-
-Ensure repeated execution does not leave stale shared memory objects or zombie processes.
-16. Testing requirements
-Preserve and run existing regression tests.
-
-Create additional integration tests covering:
-Test	Expected behavior
-Position request	Exactly 48 logical clocks
-Memory selection	Exactly 60 logical clocks
-Parameter write	Exactly 60 logical clocks
-Parameter read	Exactly 60 logical clocks
-Write followed by read	Same parameter value returned
-Random position	Correct decoded position
-Minimum position	Correct decoding of zero
-Maximum position	Correct decoding of both maximum values
-CRC verification	Successful validation of generated replies
-Repeated transactions	No stale transmission information
-Invalid length	Appropriate error status
-Unexpected encoder termination	No indefinite blocking
-Normal shutdown	IPC resources successfully released
-For position tests, use reproducible expected values that the test can verify independently of the received frame.
-
-Run at least 1,000 consecutive successful position requests without per-bit console output.
-17. Compilation requirements
-Use C11 and GCC on Linux.
-
-Provide a Makefile supporting:
-make
-make run
-make test
+Run the complete test suite using:
 make clean
+make
+make test
 
-Support execution modes equivalent to:
-./endat_sim
+Compile with strict warnings and run AddressSanitizer and UndefinedBehaviorSanitizer where supported.
+17. Development milestones
+Implement the project incrementally in the following order.
 
-Normal execution with communication logging.
-./endat_sim --step
-
-Manual execution with one logical clock per Enter press.
-./endat_sim --quiet
-
-Execution without individual bit logging.
-
-Compile using appropriate warning flags, including:
--std=c11 -Wall -Wextra -Werror -pthread
-
-18. Coding style and educational requirements
-This project is part of my bachelor's thesis. I must understand what every important part of the implementation does.
-
-Follow these requirements:
-- Prefer ordinary C functions, loops and conditional statements.
-- Use descriptive variable and function names.
-- Avoid function pointers unless genuinely necessary.
-- Avoid unnecessary generic frameworks.
-- Avoid unnecessary dynamic memory allocation.
-- Avoid excessive helper functions.
-- Avoid premature performance optimization.
-- Avoid complicated state machines where simple loops are sufficient.
-- Explain the purpose of each semaphore.
-- Document which process owns and modifies each shared variable.
-- Document communication direction changes.
-- Explain how individual bits are inserted and extracted.
-- Clearly document all simulation simplifications.
-- Preserve existing tested functionality.
-19. Expected final explanation
-After implementing and testing the project, provide:
-1. A summary of all created and modified files.
-2. An explanation of process creation and shared memory initialization.
-3. An explanation of why two semaphores are required.
-4. A walkthrough of the first six transmitted command bits.
-5. A walkthrough of encoder response generation.
-6. An explanation of how reception and unpacking work.
-7. An explanation of how both processes terminate.
-8. Compilation and execution instructions.
-9. Actual test results.
-10. Known limitations and implementation assumptions.
-Include a small sequence diagram showing how one master transmission bit and one encoder response bit are exchanged.
-
-Implement the project completely within the described scope and verify that it compiles and executes successfully.
+Milestone 1
+- Refactor reusable transmission functions.
+- Preserve EnDat 2.1 functionality.
+- Implement 0x38 without additional information.
+- Verify 43-bit response and 49 logical clocks.
+Milestone 2
+- Implement independent additional information blocks.
+- Introduce persistent configuration.
+- Verify all four AI combinations.
+- Verify individual CRC behavior.
+Milestone 3
+- Implement 0x09.
+- Introduce command supplement reception.
+- Implement MRS configuration changes.
+- Verify configuration transitions across transactions.
+Milestone 4
+- Implement 0x1B and 0x24.
+- Implement parameter processing and acknowledgements.
+- Verify simulated memory behavior.
+- Run all regression tests.
+Complete each milestone and its tests before progressing to the next.
+18. Functionality excluded from this development stage
+The following functionality will be developed separately:
+- Physical opening clocks.
+- Electrical direction switching delays.
+- Encoder calculation timing.
+- Recovery timing.
+- Actual PWM generation.
+- SPI peripherals.
+- GPIO control.
+- CLB implementation.
+- DMA.
+- Hardware-specific optimizations.
+- Complete manufacturer-specific encoder memory emulation.
+- Complete functional safety implementation.
+19. Coding style
+This is an educational bachelor's thesis project.
+- Prioritize understandable C code.
+- Preserve existing naming conventions.
+- Prefer straightforward loops and switch statements.
+- Keep functions reasonably small.
+- Avoid unnecessary function pointers.
+- Avoid generic protocol frameworks.
+- Avoid dynamic allocation where fixed storage is sufficient.
+- Avoid duplicating protocol constants.
+- Document state transitions and their reasons.
+- Explain bit ordering and CRC coverage.
+- Keep Linux-specific dependencies out of the packing layer.
+- Keep persistent configuration separate from transaction-specific information.
+20. Final deliverables
+After implementation, provide:
+1. All modified and newly created files.
+2. A summary of architectural changes.
+3. An explanation of the encoder state machine.
+4. An explanation of additional information configuration.
+5. A walkthrough of one transaction containing both additional information blocks.
+6. A walkthrough of one command supplement transaction.
+7. Actual compilation and test results.
+8. Confirmation of existing EnDat 2.1 regression behavior.
+9. A list of simulation assumptions.
+10. A list of protocol details requiring future verification.
+11. References to the documentation used for protocol-specific decisions.
+Explain the implementation in sufficient detail for me to understand and defend the design during my bachelor's thesis presentation.

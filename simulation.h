@@ -11,6 +11,7 @@ typedef struct {
     bool data;
     bool master_transmitting;
     bool reply_valid;
+    bool phase_error; /* Encoder could not perform the requested line operation. */
     /* Master authorizes one operation; encoder acknowledges its completion. */
     sem_t encoder_step;
     sem_t step_complete;
@@ -34,6 +35,7 @@ typedef struct {
 pid_t endat_sim_start(endat_sim_options_t options);
 int endat_sim_stop(void);
 unsigned int endat_sim_clock_count(void);
+endat_ai_config_t endat_sim_ai_config(void);
 
 int endat_encoder_run(endat_shared_t *shared, endat_sim_options_t options);
 

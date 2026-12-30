@@ -5,16 +5,32 @@
 #define MEMORY_SIZE (1U << ENDAT_ADDRESS_BITS)
 #define PARAMETER_PAYLOAD_BITS (ENDAT_ADDRESS_BITS + ENDAT_PARAMETER_BITS)
 
+typedef enum {
+    RX_COMMAND,
+    TX_MAIN,
+    TX_AI2,
+    TX_AI1,
+    RX_SUPPLEMENT
+} encoder_phase_e;
+
 typedef struct {
     uint16_t memory[MEMORY_SIZE][MEMORY_SIZE];
     uint16_t selected_range;
     uint32_t random_state;
     endat_sim_position_e position;
+    endat_ai_config_t ai;
+    uint16_t ack_address;
+    uint16_t ack_value;
+    bool parameter_ack_available;
+    encoder_phase_e phase;
+    endat_cmd_e command;
     uint32_t request;
     uint16_t received_bits;
     uint16_t expected_request_bits;
     uint64_t response;
     uint16_t response_bits_left;
+    uint32_t ai1_response;
+    uint32_t ai2_response;
 } encoder_t;
 
 static uint32_t next_random(encoder_t *encoder)
@@ -25,7 +41,7 @@ static uint32_t next_random(encoder_t *encoder)
     return encoder->random_state;
 }
 
-static uint64_t position_payload(encoder_t *encoder)
+static uint64_t position_payload(encoder_t *encoder, bool version22)
 {
     const uint32_t single_max = (UINT32_C(1) << ENDAT_SINGLE_TURN_BITS) - 1U;
     const uint32_t multi_max = (UINT32_C(1) << ENDAT_MULTI_TURN_BITS) - 1U;
@@ -39,7 +55,8 @@ static uint64_t position_payload(encoder_t *encoder)
         multi_turn = next_random(encoder) >> (32U - ENDAT_MULTI_TURN_BITS);
     }
 
-    uint64_t payload = 0U; /* F1 is the first bit and remains zero. */
+    /* F1=0 and (when transmitted) F2=1 indicate no error. */
+    uint64_t payload = version22 ? 1U : 0U;
     for (unsigned int i = 0U; i < ENDAT_SINGLE_TURN_BITS; ++i) {
         payload = (payload << 1U) | ((single_turn >> i) & 1U);
     }
@@ -62,6 +79,10 @@ static void receive_bit(encoder_t *encoder, bool bit)
     if (encoder->received_bits == ENDAT_COMMAND_BITS) {
         switch (encoder->request) {
         case ENDAT_CMD_TX_POSITION:
+        case ENDAT_CMD_TX_POSITION_WITH_INFO:
+        case ENDAT_CMD_TX_POSITION_SELECT_MEMORY:
+        case ENDAT_CMD_TX_POSITION_RX_PARAMETERS:
+        case ENDAT_CMD_TX_POSITION_TX_PARAMETERS:
             encoder->expected_request_bits = ENDAT_COMMAND_BITS;
             break;
         case ENDAT_CMD_SELECT_MEMORY:
@@ -73,6 +94,55 @@ static void receive_bit(encoder_t *encoder, bool bit)
             break;
         }
     }
+}
+
+static uint64_t make_reply(uint64_t payload, uint16_t payload_bits, bool leading_high)
+{
+    uint16_t crc = 0U;
+    /* All callers supply a fixed, valid payload width. */
+    (void)endat_calculate_crc(payload, payload_bits, &crc);
+    uint64_t leading = (uint64_t)leading_high << payload_bits;
+    return ((leading | payload) << ENDAT_CRC_BITS) | crc;
+}
+
+static uint32_t make_ai(const encoder_t *encoder, uint16_t mrs)
+{
+    uint16_t data = 0U;
+    bool busy = false;
+    switch (mrs) {
+    case ENDAT_MRS_AI1_DIAGNOSIS:
+        data = 0x125AU;
+        break;
+    case ENDAT_MRS_AI1_TEMPERATURE_1:
+        data = 0x0032U;
+        break;
+    case ENDAT_MRS_AI2_COMMUTATION:
+        data = 0x3456U;
+        break;
+    case ENDAT_MRS_AI2_ACCELERATION:
+        data = 0x0078U;
+        break;
+    case ENDAT_MRS_AI1_ACK_MRS_CODE:
+        data = (uint16_t)(encoder->selected_range << 8U);
+        break;
+    case ENDAT_MRS_AI1_ACK_MEM_CONTENT_LSB:
+    case ENDAT_MRS_AI1_ACK_MEM_CONTENT_MSB:
+        /* There is no EEPROM delay, but no acknowledgement exists until a
+           parameter supplement has actually finished. */
+        busy = !encoder->parameter_ack_available;
+        if (!busy) {
+            uint16_t byte = mrs == ENDAT_MRS_AI1_ACK_MEM_CONTENT_LSB ?
+                            (uint16_t)(encoder->ack_value & 0xFFU) : encoder->ack_value >> 8U;
+            data = (uint16_t)((encoder->ack_address << 8U) | byte);
+        }
+        break;
+    default: /* NOP carries status and the identifier, with zero filler. */
+        break;
+    }
+
+    uint32_t payload = (UINT32_C(1) << 22U) | ((uint32_t)busy << 21U) |
+                       ((uint32_t)(mrs & 0x1FU) << 16U) | data;
+    return (uint32_t)make_reply(payload, ENDAT_AI_PAYLOAD_BITS, false);
 }
 
 static void prepare_response(encoder_t *encoder)
@@ -88,17 +158,26 @@ static void prepare_response(encoder_t *encoder)
         return;
     }
 
-    uint32_t command = request >> (received_bits - ENDAT_COMMAND_BITS);
+    endat_cmd_e command = (endat_cmd_e)(request >> (received_bits - ENDAT_COMMAND_BITS));
+    encoder->command = command;
+    bool version22 = endat_is_position_22(command);
     uint64_t payload;
     uint16_t payload_bits;
-    if (command == ENDAT_CMD_TX_POSITION) {
-        payload = position_payload(encoder);
-        payload_bits = 1U + ENDAT_POSITION_BITS;
+    if (command == ENDAT_CMD_TX_POSITION || version22) {
+        payload = position_payload(encoder, version22);
+        payload_bits = (uint16_t)((version22 ? 2U : 1U) + ENDAT_POSITION_BITS);
+        if (version22 && encoder->ai.add_info2_enabled) {
+            encoder->ai2_response = make_ai(encoder, encoder->ai.add_info2_mrs);
+        }
+        if (version22 && encoder->ai.add_info1_enabled) {
+            encoder->ai1_response = make_ai(encoder, encoder->ai.add_info1_mrs);
+        }
     } else {
         uint16_t address = (uint16_t)((request >> ENDAT_PARAMETER_BITS) & (MEMORY_SIZE - 1U));
         uint16_t value = 0U;
         if (command == ENDAT_CMD_SELECT_MEMORY) {
             encoder->selected_range = address;
+            encoder->parameter_ack_available = false;
         } else if (command == ENDAT_CMD_RX_PARAMETERS) {
             value = (uint16_t)request;
             encoder->memory[encoder->selected_range][address] = value;
@@ -109,11 +188,99 @@ static void prepare_response(encoder_t *encoder)
         payload_bits = PARAMETER_PAYLOAD_BITS;
     }
 
-    uint16_t crc;
-    if (endat_calculate_crc(payload, payload_bits, &crc) == ENDAT_CRC_OK) {
-        /* Insert the start bit above the payload, then append the CRC. */
-        encoder->response = (((UINT64_C(1) << payload_bits) | payload) << ENDAT_CRC_BITS) | crc;
-        encoder->response_bits_left = (uint16_t)(1U + payload_bits + ENDAT_CRC_BITS);
+    encoder->response = make_reply(payload, payload_bits, true);
+    encoder->response_bits_left = (uint16_t)(1U + payload_bits + ENDAT_CRC_BITS);
+    encoder->phase = TX_MAIN;
+}
+
+static bool receive_supplement(encoder_t *encoder, bool bit)
+{
+    uint16_t width = endat_supplement_nbits(encoder->command);
+    if (encoder->received_bits == 0U && !bit) {
+        return false;
+    }
+    encoder->request = (encoder->request << 1U) | (bit ? 1U : 0U);
+    if (++encoder->received_bits < width) {
+        return true;
+    }
+    uint32_t request = encoder->request;
+    encoder->request = 0U;
+    encoder->received_bits = 0U;
+    encoder->phase = RX_COMMAND;
+
+    bool write = encoder->command == ENDAT_CMD_TX_POSITION_RX_PARAMETERS;
+    unsigned int address_shift = write ? ENDAT_PARAMETER_BITS : 0U;
+    uint16_t address = (uint16_t)((request >> address_shift) & (MEMORY_SIZE - 1U));
+    if (encoder->command == ENDAT_CMD_TX_POSITION_SELECT_MEMORY) {
+        int channel = endat_mrs_channel(address);
+        if (channel < 0) {
+            return false;
+        }
+        if (channel == 0) {
+            encoder->selected_range = address;
+            encoder->parameter_ack_available = false;
+        } else {
+            endat_apply_ai_selection(&encoder->ai, address, channel);
+        }
+    } else {
+        uint16_t *value = &encoder->memory[encoder->selected_range][address];
+        if (write) {
+            *value = (uint16_t)request;
+        }
+        encoder->ack_address = address;
+        encoder->ack_value = *value;
+        encoder->parameter_ack_available = true;
+    }
+    return true;
+}
+
+static void advance_response(encoder_t *encoder)
+{
+    if (encoder->phase == TX_MAIN && endat_is_position_22(encoder->command) &&
+        encoder->ai.add_info2_enabled) {
+        encoder->phase = TX_AI2;
+        encoder->response = encoder->ai2_response;
+        encoder->response_bits_left = ENDAT_AI_BLOCK_BITS;
+    } else if ((encoder->phase == TX_MAIN || encoder->phase == TX_AI2) &&
+               endat_is_position_22(encoder->command) && encoder->ai.add_info1_enabled) {
+        encoder->phase = TX_AI1;
+        encoder->response = encoder->ai1_response;
+        encoder->response_bits_left = ENDAT_AI_BLOCK_BITS;
+    } else {
+        encoder->phase = endat_supplement_nbits(encoder->command) == 0U ?
+                         RX_COMMAND : RX_SUPPLEMENT;
+    }
+}
+
+static void process_line(encoder_t *encoder, endat_shared_t *shared)
+{
+    shared->phase_error = false;
+    shared->reply_valid = false;
+    if (shared->master_transmitting) {
+        if (encoder->phase == RX_COMMAND) {
+            receive_bit(encoder, shared->data);
+        } else if (encoder->phase == RX_SUPPLEMENT) {
+            shared->phase_error = !receive_supplement(encoder, shared->data);
+        } else {
+            shared->phase_error = true;
+        }
+        return;
+    }
+
+    if (encoder->phase == RX_COMMAND && encoder->received_bits != 0U) {
+        prepare_response(encoder);
+    }
+    if (encoder->response_bits_left == 0U) {
+        shared->data = false;
+        shared->phase_error = encoder->phase == RX_SUPPLEMENT;
+        return;
+    }
+
+    shared->reply_valid = true;
+    --encoder->response_bits_left;
+    shared->data = ((encoder->response >> encoder->response_bits_left) & 1U) != 0U;
+    if (encoder->response_bits_left == 0U) {
+        advance_response(encoder);
     }
 }
 
@@ -131,20 +298,7 @@ int endat_encoder_run(endat_shared_t *shared, endat_sim_options_t options)
         if (shared->shutdown) {
             return 0;
         }
-        if (shared->master_transmitting) {
-            encoder.response_bits_left = 0U;
-            receive_bit(&encoder, shared->data);
-        } else {
-            if (encoder.received_bits != 0U) {
-                prepare_response(&encoder);
-            }
-            shared->reply_valid = encoder.response_bits_left != 0U;
-            shared->data = false;
-            if (shared->reply_valid) {
-                --encoder.response_bits_left;
-                shared->data = ((encoder.response >> encoder.response_bits_left) & 1U) != 0U;
-            }
-        }
+        process_line(&encoder, shared);
         if (sem_post(&shared->step_complete) == -1) {
             return 1;
         }

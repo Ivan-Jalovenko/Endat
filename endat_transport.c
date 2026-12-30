@@ -15,6 +15,7 @@ static pid_t encoder_pid;
 static endat_sim_options_t settings;
 static unsigned int clock_count;
 static bool session_failed;
+static endat_ai_config_t active_ai;
 
 pid_t endat_sim_start(endat_sim_options_t options)
 {
@@ -48,6 +49,7 @@ pid_t endat_sim_start(endat_sim_options_t options)
     shared->data = false;
     shared->master_transmitting = false;
     shared->reply_valid = false;
+    shared->phase_error = false;
     shared->shutdown = false;
     if (sem_init(&shared->encoder_step, 1, 0) == -1) {
         goto unmap;
@@ -64,6 +66,7 @@ pid_t endat_sim_start(endat_sim_options_t options)
         settings = options;
         clock_count = 0U;
         session_failed = false;
+        active_ai = (endat_ai_config_t){0};
         return encoder_pid;
     }
 
@@ -128,6 +131,11 @@ unsigned int endat_sim_clock_count(void)
     return clock_count;
 }
 
+endat_ai_config_t endat_sim_ai_config(void)
+{
+    return active_ai;
+}
+
 static int step_encoder(void)
 {
     if (settings.manual_step) {
@@ -171,6 +179,13 @@ static endat_status_e validate_lengths(const endat_transport_t *transport)
         tx_bits = ENDAT_COMMAND_BITS;
         rx_bits = ENDAT_POSITION_REPLY_BITS;
         break;
+    case ENDAT_CMD_TX_POSITION_WITH_INFO:
+    case ENDAT_CMD_TX_POSITION_SELECT_MEMORY:
+    case ENDAT_CMD_TX_POSITION_RX_PARAMETERS:
+    case ENDAT_CMD_TX_POSITION_TX_PARAMETERS:
+        tx_bits = ENDAT_COMMAND_BITS;
+        rx_bits = ENDAT_POSITION_22_REPLY_BITS;
+        break;
     case ENDAT_CMD_SELECT_MEMORY:
     case ENDAT_CMD_RX_PARAMETERS:
     case ENDAT_CMD_TX_PARAMETERS:
@@ -183,15 +198,72 @@ static endat_status_e validate_lengths(const endat_transport_t *transport)
     if (transport->tx_command_nbits != tx_bits || transport->rx_expected_nbits != rx_bits) {
         return ENDAT_ERR_INVALID_LENGTH;
     }
+    if (transport->tx_command >> (tx_bits - ENDAT_COMMAND_BITS) !=
+        (uint32_t)transport->command) {
+        return ENDAT_ERR_INVALID_ARGUMENT;
+    }
+    uint16_t supplement_bits = endat_supplement_nbits(transport->command);
+    if (transport->tx_supplement_nbits != supplement_bits ||
+        (supplement_bits != 0U && (transport->tx_supplement >> (supplement_bits - 1U)) != 1U)) {
+        return ENDAT_ERR_INVALID_SUPPLEMENT;
+    }
     return ENDAT_OK;
 }
 
-static void log_bit(const char *transmitter, unsigned int sent, unsigned int received)
+static void log_bit(const char *transmitter, const char *phase)
 {
     if (!settings.quiet) {
-        printf("%5u   %-11s %4u %10u %10u\n", clock_count, transmitter,
-               (unsigned int)shared->data, sent, received);
+        printf("%5u   %-11s %-12s %u\n", clock_count, transmitter, phase,
+               (unsigned int)shared->data);
     }
+}
+
+static endat_status_e transmit_bits(uint32_t field, uint16_t width, const char *phase)
+{
+    shared->master_transmitting = true;
+    for (unsigned int i = width; i > 0U; --i) {
+        shared->data = ((field >> (i - 1U)) & 1U) != 0U;
+        if (step_encoder() == -1) {
+            return ENDAT_ERR_TRANSPORT;
+        }
+        log_bit("MASTER", phase);
+        if (shared->phase_error) {
+            return ENDAT_ERR_PHASE;
+        }
+    }
+    return ENDAT_OK;
+}
+
+static endat_status_e receive_bits(uint64_t *field, uint16_t *captured, uint16_t width,
+                                   const char *phase, endat_status_e length_error)
+{
+    shared->master_transmitting = false;
+    for (unsigned int i = 0U; i < width; ++i) {
+        if (step_encoder() == -1) {
+            return ENDAT_ERR_TRANSPORT;
+        }
+        if (shared->phase_error) {
+            return ENDAT_ERR_PHASE;
+        }
+        if (!shared->reply_valid) {
+            return length_error;
+        }
+        *field = (*field << 1U) | (shared->data ? 1U : 0U);
+        ++*captured;
+        log_bit("ENCODER", phase);
+    }
+    return ENDAT_OK;
+}
+
+static endat_status_e receive_ai(uint32_t *field, uint16_t *captured, bool *present,
+                                 const char *phase)
+{
+    uint64_t bits = 0U;
+    endat_status_e status = receive_bits(&bits, captured, ENDAT_AI_BLOCK_BITS,
+                                         phase, ENDAT_ERR_AI_LENGTH);
+    *field = (uint32_t)bits; /* At most 30 bits were captured. */
+    *present = status == ENDAT_OK;
+    return status;
 }
 
 endat_status_e endat_transfer(endat_transport_t *transport)
@@ -201,6 +273,14 @@ endat_status_e endat_transfer(endat_transport_t *transport)
     }
     transport->rx_response = 0U;
     transport->rx_response_nbits = 0U;
+    transport->rx_add_info1 = 0U;
+    transport->rx_add_info2 = 0U;
+    transport->rx_add_info1_nbits = 0U;
+    transport->rx_add_info2_nbits = 0U;
+    transport->add_info1_present = false;
+    transport->add_info2_present = false;
+    transport->add_info1_expected = false;
+    transport->add_info2_expected = false;
     clock_count = 0U;
     endat_status_e status = validate_lengths(transport);
     if (status != ENDAT_OK) {
@@ -210,35 +290,72 @@ endat_status_e endat_transfer(endat_transport_t *transport)
         return ENDAT_ERR_TRANSPORT;
     }
 
-    unsigned int tx_bits = transport->tx_command_nbits;
+    endat_ai_config_t next_ai = active_ai;
+    if (transport->command == ENDAT_CMD_TX_POSITION_SELECT_MEMORY) {
+        uint16_t mrs = (uint16_t)(transport->tx_supplement & 0xFFU);
+        int channel = endat_mrs_channel(mrs);
+        if (channel < 0) {
+            return ENDAT_ERR_UNSUPPORTED_MRS;
+        }
+        endat_apply_ai_selection(&next_ai, mrs, channel);
+    }
+    bool version22 = endat_is_position_22(transport->command);
+    transport->add_info1_expected = version22 && active_ai.add_info1_enabled;
+    transport->add_info2_expected = version22 && active_ai.add_info2_enabled;
     if (!settings.quiet) {
-        puts("CLOCK   TRANSMITTER DATA   TX_COUNT   RX_COUNT");
+        puts("CLOCK   TRANSMITTER PHASE        DATA");
     }
-    shared->master_transmitting = true;
-    for (unsigned int i = tx_bits; i > 0U; --i) {
-        shared->data = ((transport->tx_command >> (i - 1U)) & 1U) != 0U;
-        if (step_encoder() == -1) {
-            goto synchronization_failed;
-        }
-        log_bit("MASTER", tx_bits - i + 1U, 0U);
+    status = transmit_bits(transport->tx_command, transport->tx_command_nbits, "COMMAND");
+    if (status != ENDAT_OK) {
+        goto failed;
     }
-
     /* The next logical clock belongs to the encoder and carries the start bit. */
-    shared->master_transmitting = false;
-    for (unsigned int i = 0U; i < transport->rx_expected_nbits; ++i) {
-        if (step_encoder() == -1) {
-            goto synchronization_failed;
-        }
-        if (!shared->reply_valid) {
-            return ENDAT_ERR_INVALID_LENGTH;
-        }
-        transport->rx_response = (transport->rx_response << 1U) | (shared->data ? 1U : 0U);
-        ++transport->rx_response_nbits;
-        log_bit("ENCODER", tx_bits, transport->rx_response_nbits);
+    const char *main_phase = version22 || transport->command == ENDAT_CMD_TX_POSITION ?
+                             "POSITION" : "PARAMETER";
+    status = receive_bits(&transport->rx_response, &transport->rx_response_nbits,
+                          transport->rx_expected_nbits, main_phase, ENDAT_ERR_INVALID_LENGTH);
+    if (status != ENDAT_OK) {
+        goto failed;
     }
+    if (transport->add_info2_expected) {
+        status = receive_ai(&transport->rx_add_info2, &transport->rx_add_info2_nbits,
+                            &transport->add_info2_present, "AI2");
+        if (status != ENDAT_OK) {
+            goto failed;
+        }
+    }
+    if (transport->add_info1_expected) {
+        status = receive_ai(&transport->rx_add_info1, &transport->rx_add_info1_nbits,
+                            &transport->add_info1_present, "AI1");
+        if (status != ENDAT_OK) {
+            goto failed;
+        }
+    }
+    if (version22) {
+        /* Verify framing, CRCs and the current selection before sending any supplement. */
+        endat_packet_t reply = {.cmd.command = transport->command};
+        status = endat_unpack(&reply, transport);
+        if (status != ENDAT_OK) {
+            goto failed;
+        }
+        if ((reply.add_info1_present && reply.add_info1.info != (active_ai.add_info1_mrs & 0x1FU)) ||
+            (reply.add_info2_present && reply.add_info2.info != (active_ai.add_info2_mrs & 0x1FU))) {
+            status = ENDAT_ERR_PHASE;
+            goto failed;
+        }
+    }
+    if (transport->tx_supplement_nbits != 0U) {
+        status = transmit_bits(transport->tx_supplement, transport->tx_supplement_nbits, "SUPPLEMENT");
+        if (status != ENDAT_OK) {
+            goto failed;
+        }
+    }
+    active_ai = next_ai;
     return ENDAT_OK;
 
-synchronization_failed:
+failed:
+    /* A partial exchange can leave the encoder in a different phase. Restart
+       the session before trusting the master-side configuration again. */
     session_failed = true;
-    return ENDAT_ERR_TRANSPORT;
+    return status;
 }

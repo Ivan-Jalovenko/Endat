@@ -13,6 +13,9 @@
 #define ENDAT_CRC_BITS           5U
 #define ENDAT_POSITION_REPLY_BITS  (2U + ENDAT_POSITION_BITS + ENDAT_CRC_BITS)
 #define ENDAT_PARAMETER_REPLY_BITS (1U + ENDAT_ADDRESS_BITS + ENDAT_PARAMETER_BITS + ENDAT_CRC_BITS)
+#define ENDAT_POSITION_22_REPLY_BITS (ENDAT_POSITION_REPLY_BITS + 1U)
+#define ENDAT_AI_PAYLOAD_BITS   24U
+#define ENDAT_AI_BLOCK_BITS     (1U + ENDAT_AI_PAYLOAD_BITS + ENDAT_CRC_BITS)
 
 /* ------------------------------------------------------------------ */
 /* Commands                                                           */
@@ -92,7 +95,14 @@ typedef enum {
     ENDAT_ERR_INVALID_START_BIT,
     ENDAT_ERR_CRC_MISMATCH,
     ENDAT_ERR_ACK_MISMATCH,
-    ENDAT_ERR_TRANSPORT
+    ENDAT_ERR_TRANSPORT,
+    ENDAT_ERR_AI_LENGTH,
+    ENDAT_ERR_AI_LEADING_BIT,
+    ENDAT_ERR_AI1_CRC_MISMATCH,
+    ENDAT_ERR_AI2_CRC_MISMATCH,
+    ENDAT_ERR_INVALID_SUPPLEMENT,
+    ENDAT_ERR_UNSUPPORTED_MRS,
+    ENDAT_ERR_PHASE
 } endat_status_e;
 
 typedef enum {
@@ -113,6 +123,7 @@ typedef struct {
 } endat_device_frame_t;
 
 typedef struct {
+    /* Normalized errors. F1 is active-high and F2 is active-low on DATA. */
     bool err_flag1;
     bool err_flag2;
     uint32_t pos_one_revol;

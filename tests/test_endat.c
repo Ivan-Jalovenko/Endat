@@ -143,7 +143,7 @@ static void test_position(void)
     assert(endat_unpack(&packet, &response) == ENDAT_ERR_INVALID_LENGTH);
     response.command = ENDAT_CMD_TX_PARAMETERS;
     assert(endat_unpack(&packet, &response) == ENDAT_ERR_INVALID_ARGUMENT);
-    packet.cmd.command = ENDAT_CMD_TX_POSITION_WITH_INFO;
+    packet.cmd.command = ENDAT_CMD_TX_POSITION_RESET_ERRORS;
     assert(endat_unpack(&packet, &response) == ENDAT_ERR_UNSUPPORTED_CMD);
     assert(endat_unpack(NULL, &response) == ENDAT_ERR_NULL_PTR);
     assert(endat_unpack(&packet, NULL) == ENDAT_ERR_NULL_PTR);
@@ -336,8 +336,9 @@ static void test_parameter_boundaries(void)
 static void test_command_and_address_ranges(void)
 {
     for (unsigned code = 0; code < 64U; ++code) {
-        if (code == 0x07U || code == 0x0EU || code == 0x1CU || code == 0x23U) {
-            continue; /* The four supported commands have their own tests. */
+        if (code == 0x07U || code == 0x0EU || code == 0x1CU || code == 0x23U ||
+            endat_is_position_22((endat_cmd_e)code)) {
+            continue; /* Supported commands have their own tests. */
         }
         endat_packet_t packet = {.cmd.command = (endat_cmd_e)code};
         endat_transport_t exchange = {.tx_command = 7U, .tx_command_nbits = 6U};
@@ -393,6 +394,89 @@ static void test_invalid_replies(void)
     }
 }
 
+static void test_position_22_and_ai(void)
+{
+    endat_packet_t packet = {.cmd.command = ENDAT_CMD_TX_POSITION_WITH_INFO};
+    endat_transport_t exchange;
+    assert(endat_pack(&packet, &exchange) == ENDAT_OK);
+    assert(exchange.tx_command == 0x38U && exchange.tx_command_nbits == 6U);
+    assert(exchange.rx_expected_nbits == 43U && exchange.tx_supplement_nbits == 0U);
+    exchange.rx_response_nbits = 43U;
+    exchange.rx_response = UINT64_C(0x50000000007);
+    assert(endat_unpack(&packet, &exchange) == ENDAT_OK);
+    assert(packet.pos_present && !packet.pos.err_flag1 && !packet.pos.err_flag2);
+    assert(packet.pos.pos_one_revol == 0U && packet.pos.rev_counter == 0U);
+    exchange.rx_response = UINT64_C(0x40000000014);
+    assert(endat_unpack(&packet, &exchange) == ENDAT_OK);
+    assert(!packet.pos.err_flag1 && packet.pos.err_flag2);
+    exchange.rx_response = UINT64_C(0x7000000000A);
+    assert(endat_unpack(&packet, &exchange) == ENDAT_OK);
+    assert(packet.pos.err_flag1 && !packet.pos.err_flag2);
+    exchange.rx_response = UINT64_C(0x6FFFFFFFFF1);
+    assert(endat_unpack(&packet, &exchange) == ENDAT_OK);
+    assert(packet.pos.err_flag1 && packet.pos.err_flag2);
+    assert(packet.pos.pos_one_revol == 524287U && packet.pos.rev_counter == 65535U);
+
+    exchange.rx_add_info1 = UINT32_C(0x14224685);
+    exchange.rx_add_info2 = UINT32_C(0x0A2ACF0B);
+    exchange.rx_add_info1_nbits = exchange.rx_add_info2_nbits = 30U;
+    exchange.add_info1_expected = exchange.add_info1_present = true;
+    exchange.add_info2_expected = exchange.add_info2_present = true;
+    assert(endat_unpack(&packet, &exchange) == ENDAT_OK);
+    assert(packet.add_info1_present && packet.add_info2_present);
+    assert(packet.add_info1.wrn && !packet.add_info1.rm && packet.add_info1.busy);
+    assert(packet.add_info1.info == 1U && packet.add_info1.adr_or_data == 0x12U);
+    assert(packet.add_info1.data == 0x34U && packet.add_info1.crc == 5U);
+    assert(!packet.add_info2.wrn && packet.add_info2.rm && !packet.add_info2.busy);
+    assert(packet.add_info2.info == 17U && packet.add_info2.adr_or_data == 0x56U);
+    assert(packet.add_info2.data == 0x78U && packet.add_info2.crc == 11U);
+
+    exchange.rx_add_info2 = UINT32_C(0x14224685);
+    assert(endat_unpack(&packet, &exchange) == ENDAT_ERR_PHASE);
+    exchange.rx_add_info2 = UINT32_C(0x0A2ACF0B);
+    exchange.rx_response ^= 1U;
+    assert(endat_unpack(&packet, &exchange) == ENDAT_ERR_CRC_MISMATCH);
+    assert(!packet.pos_present && !packet.add_info1_present && !packet.add_info2_present);
+    exchange.rx_response ^= 1U;
+    exchange.rx_add_info1 ^= 1U;
+    assert(endat_unpack(&packet, &exchange) == ENDAT_ERR_AI1_CRC_MISMATCH);
+    exchange.rx_add_info1 ^= 1U;
+    exchange.rx_add_info2 ^= 1U;
+    assert(endat_unpack(&packet, &exchange) == ENDAT_ERR_AI2_CRC_MISMATCH);
+    exchange.rx_add_info2 ^= 1U;
+    exchange.rx_add_info2 |= UINT32_C(1) << 29U;
+    assert(endat_unpack(&packet, &exchange) == ENDAT_ERR_AI_LEADING_BIT);
+    exchange.rx_add_info2_nbits = 29U;
+    assert(endat_unpack(&packet, &exchange) == ENDAT_ERR_AI_LENGTH);
+    exchange.rx_response_nbits = 42U;
+    assert(endat_unpack(&packet, &exchange) == ENDAT_ERR_INVALID_LENGTH);
+}
+
+static void test_supplements(void)
+{
+    endat_packet_t packet = {.cmd = {ENDAT_CMD_TX_POSITION_SELECT_MEMORY, 0x50U, 0U}};
+    endat_transport_t exchange;
+    assert(endat_pack(&packet, &exchange) == ENDAT_OK);
+    assert(exchange.tx_command == 0x09U && exchange.tx_command_nbits == 6U);
+    assert(exchange.tx_supplement == 0x150U && exchange.tx_supplement_nbits == 9U);
+    assert(exchange.add_info1_control == ENDAT_AI_NO_CHANGE);
+    assert(exchange.add_info2_control == ENDAT_AI_ENABLE);
+    assert(!exchange.add_info2_expected && exchange.rx_expected_nbits == 43U);
+    packet.cmd.mrs_or_adr = 0x4FU;
+    assert(endat_pack(&packet, &exchange) == ENDAT_OK);
+    assert(exchange.add_info1_control == ENDAT_AI_DISABLE && exchange.tx_supplement == 0x14FU);
+    packet.cmd.mrs_or_adr = 0x42U;
+    assert(endat_pack(&packet, &exchange) == ENDAT_ERR_UNSUPPORTED_MRS);
+    packet.cmd = (endat_device_frame_t){ENDAT_CMD_TX_POSITION_RX_PARAMETERS, 0x96U, 0xABCDU};
+    assert(endat_pack(&packet, &exchange) == ENDAT_OK);
+    assert(exchange.tx_command == 0x1BU && exchange.tx_command_nbits == 6U);
+    assert(exchange.tx_supplement == 0x196ABCDU && exchange.tx_supplement_nbits == 25U);
+    packet.cmd.command = ENDAT_CMD_TX_POSITION_TX_PARAMETERS;
+    assert(endat_pack(&packet, &exchange) == ENDAT_OK);
+    assert(exchange.tx_command == 0x24U && exchange.tx_command_nbits == 6U);
+    assert(exchange.tx_supplement == 0x196U && exchange.tx_supplement_nbits == 9U);
+}
+
 int main(void)
 {
     test_pack();
@@ -406,6 +490,8 @@ int main(void)
     test_parameter_boundaries();
     test_command_and_address_ranges();
     test_invalid_replies();
+    test_position_22_and_ai();
+    test_supplements();
     puts("EnDat tests passed.");
     return 0;
 }

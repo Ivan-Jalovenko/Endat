@@ -101,17 +101,107 @@ static void test_errors(void)
     transport.command = ENDAT_CMD_RESET;
     assert(endat_transfer(&transport) == ENDAT_ERR_UNSUPPORTED_CMD);
 
-    /* Position metadata with unsupported bits on DATA must elicit no reply. */
+    /* Reject inconsistent metadata before driving the shared line. */
     assert(endat_pack(&packet, &transport) == ENDAT_OK);
     transport.tx_command = ENDAT_CMD_RESET;
-    assert(endat_transfer(&transport) == ENDAT_ERR_INVALID_LENGTH);
-    assert(endat_sim_clock_count() == 7U && transport.rx_response_nbits == 0U);
+    assert(endat_transfer(&transport) == ENDAT_ERR_INVALID_ARGUMENT);
+    assert(endat_sim_clock_count() == 0U && transport.rx_response_nbits == 0U);
+    endat_packet_t selection = {.cmd = {ENDAT_CMD_TX_POSITION_SELECT_MEMORY, 0x40U, 0U}};
+    assert(endat_pack(&selection, &transport) == ENDAT_OK);
+    transport.tx_supplement ^= 0x100U;
+    assert(endat_transfer(&transport) == ENDAT_ERR_INVALID_SUPPLEMENT);
+    assert(endat_sim_clock_count() == 0U);
     check_position(0U, 0U);
 
     assert(kill(pid, SIGKILL) == 0);
     assert(endat_pack(&packet, &transport) == ENDAT_OK);
     assert(endat_transfer(&transport) == ENDAT_ERR_TRANSPORT);
     check_cleanup(pid, -1);
+}
+
+static endat_packet_t select_mrs(uint16_t mrs, unsigned int clocks)
+{
+    return exchange(ENDAT_CMD_TX_POSITION_SELECT_MEMORY, mrs, 0U, clocks);
+}
+
+static void test_endat22(void)
+{
+    pid_t pid = start_encoder(ENDAT_POSITION_MINIMUM);
+    endat_packet_t packet = exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 49U);
+    assert(packet.pos_present && !packet.pos.err_flag1 && !packet.pos.err_flag2);
+    assert(packet.pos.pos_one_revol == 0U && packet.pos.rev_counter == 0U);
+    assert(!packet.add_info1_present && !packet.add_info2_present);
+
+    packet = select_mrs(ENDAT_MRS_AI1_NOP, 58U);
+    assert(!packet.add_info1_present);
+    packet = exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 79U);
+    assert(packet.add_info1_present && !packet.add_info2_present);
+    assert(packet.add_info1.info == 0U && packet.add_info1.rm);
+    assert(packet.add_info1.adr_or_data == 0U && packet.add_info1.data == 0U);
+    packet = select_mrs(ENDAT_MRS_AI2_NOP, 88U);
+    assert(packet.add_info1_present && !packet.add_info2_present);
+    packet = exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 109U);
+    /* A swap of AI2 and AI1 fails identifier validation in the transport. */
+    assert(packet.add_info1_present && packet.add_info2_present);
+    assert(packet.add_info1.info == 0U && packet.add_info2.info == 16U);
+    assert(packet.add_info2.adr_or_data == 0U && packet.add_info2.data == 0U);
+    (void)select_mrs(ENDAT_MRS_AI1_NO_MORE, 118U);
+    packet = exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 79U);
+    assert(!packet.add_info1_present && packet.add_info2_present);
+    (void)select_mrs(ENDAT_MRS_AI2_NO_MORE, 88U);
+    packet = exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 49U);
+    assert(!packet.add_info1_present && !packet.add_info2_present);
+
+    (void)select_mrs(0xA1U, 58U);
+    (void)select_mrs(ENDAT_MRS_AI1_ACK_MRS_CODE, 58U);
+    packet = exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 79U);
+    assert(packet.add_info1.info == 7U && packet.add_info1.adr_or_data == 0xA1U);
+    (void)select_mrs(ENDAT_MRS_AI1_ACK_MEM_CONTENT_LSB, 88U);
+    packet = exchange(ENDAT_CMD_TX_POSITION_RX_PARAMETERS, 0x96U, 0xABCDU, 104U);
+    assert(packet.add_info1.busy && !packet.parameter_present);
+    packet = exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 79U);
+    assert(!packet.add_info1.busy && packet.add_info1.adr_or_data == 0x96U);
+    assert(packet.add_info1.data == 0xCDU);
+    packet = exchange(ENDAT_CMD_TX_PARAMETERS, 0x96U, 0U, 60U);
+    assert(packet.parameter_present && packet.parameter.value == 0xABCDU);
+    (void)exchange(ENDAT_CMD_RX_PARAMETERS, 0x97U, 0x5432U, 60U);
+    packet = exchange(ENDAT_CMD_TX_POSITION_TX_PARAMETERS, 0x97U, 0U, 88U);
+    assert(packet.add_info1.adr_or_data == 0x96U && packet.add_info1.data == 0xCDU);
+    packet = select_mrs(ENDAT_MRS_AI1_ACK_MEM_CONTENT_MSB, 88U);
+    assert(packet.add_info1.adr_or_data == 0x97U && packet.add_info1.data == 0x32U);
+    packet = exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 79U);
+    assert(packet.add_info1.info == 6U && packet.add_info1.adr_or_data == 0x97U);
+    assert(packet.add_info1.data == 0x54U);
+
+    (void)select_mrs(ENDAT_MRS_AI1_DIAGNOSIS, 88U);
+    packet = select_mrs(ENDAT_MRS_AI2_COMMUTATION, 88U);
+    assert(packet.add_info1.info == 1U && packet.add_info1.adr_or_data == 0x12U);
+    assert(packet.add_info1.data == 0x5AU);
+    packet = select_mrs(ENDAT_MRS_AI1_TEMPERATURE_1, 118U);
+    assert(packet.add_info2.info == 17U && packet.add_info2.adr_or_data == 0x34U);
+    assert(packet.add_info2.data == 0x56U);
+    packet = select_mrs(ENDAT_MRS_AI2_ACCELERATION, 118U);
+    assert(packet.add_info1.info == 12U && packet.add_info1.data == 0x32U);
+    packet = select_mrs(ENDAT_MRS_AI2_NO_MORE, 118U);
+    assert(packet.add_info2.info == 18U && packet.add_info2.data == 0x78U);
+    (void)select_mrs(ENDAT_MRS_AI1_ACK_MEM_CONTENT_MSB, 88U);
+
+    /* 250 rounds of four different commands with a persistent AI selection. */
+    for (unsigned int i = 0U; i < 250U; ++i) {
+        (void)exchange(ENDAT_CMD_TX_POSITION, 0U, 0U, 48U);
+        (void)exchange(ENDAT_CMD_TX_POSITION_RX_PARAMETERS, 0x97U,
+                       (uint16_t)((i << 8U) | 0x5AU), 104U);
+        (void)exchange(ENDAT_CMD_TX_POSITION_TX_PARAMETERS, 0x97U, 0U, 88U);
+        packet = exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 79U);
+        assert(packet.add_info1_present && !packet.add_info2_present);
+        assert(packet.add_info1.adr_or_data == 0x97U && packet.add_info1.data == i);
+    }
+    check_cleanup(pid, 0);
+
+    pid = start_encoder(ENDAT_POSITION_MAXIMUM);
+    packet = exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 49U);
+    assert(packet.pos.pos_one_revol == 524287U && packet.pos.rev_counter == 65535U);
+    check_cleanup(pid, 0);
 }
 
 int main(void)
@@ -126,6 +216,7 @@ int main(void)
     check_position(524287U, 65535U);
     check_cleanup(pid, 0);
     test_errors();
-    puts("Transport tests passed (including 1,000 consecutive position requests).");
+    test_endat22();
+    puts("Transport tests passed (including 1,000 consecutive mixed requests).");
     return 0;
 }

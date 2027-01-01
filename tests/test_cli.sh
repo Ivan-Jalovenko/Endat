@@ -7,12 +7,13 @@ output=$(
         cat <<'END_COMMANDS'
 write 0x100 1
 select22 0x42
-select 0161
-write 0x96 0xABCD
+001110
+001110 0b10100001
+011100 0x96 0xABCD
 read 150
 select22 0x41
 select22 0x52
-position22
+111000
 write22 150 0x4321
 read22 0x96
 pending
@@ -42,6 +43,13 @@ Input line is too long
 MRS or address must be between
 ENDAT_ERR_UNSUPPORTED_MRS
 Selected MRS: 0xA1
+Usage: select <mrs>
+Master -> encoder command (30 bits): 001110101000010000000000000000
+Encoder -> master reply (30 bits): 110100001000000000000000011100
+Master -> encoder command (6 bits): 000111
+Master -> encoder supplement (9 bits): 101000001
+Encoder -> master AI2 (30 bits):
+Encoder -> master AI1 (30 bits):
 Received value: 0xABCD (43981)
 Logical clocks: 109
 Confirmed value: 0x4321 (17185)

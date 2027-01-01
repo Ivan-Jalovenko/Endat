@@ -28,7 +28,15 @@ static void test_parser(void)
         {"select22 0x52", ENDAT_CMD_TX_POSITION_SELECT_MEMORY, 0x52, 0},
         {"write22 255 65535", ENDAT_CMD_TX_POSITION_RX_PARAMETERS, 255, 65535},
         {"write22 0 0", ENDAT_CMD_TX_POSITION_RX_PARAMETERS, 0, 0},
-        {"read22 0XFF", ENDAT_CMD_TX_POSITION_TX_PARAMETERS, 255, 0}
+        {"read22 0XFF", ENDAT_CMD_TX_POSITION_TX_PARAMETERS, 255, 0},
+        {"000111", ENDAT_CMD_TX_POSITION, 0, 0},
+        {"001110 0b10100001", ENDAT_CMD_SELECT_MEMORY, 0xA1, 0},
+        {"011100 150 0b1010101111001101", ENDAT_CMD_RX_PARAMETERS, 0x96, 0xABCD},
+        {"100011 0B10010110", ENDAT_CMD_TX_PARAMETERS, 0x96, 0},
+        {"111000", ENDAT_CMD_TX_POSITION_WITH_INFO, 0, 0},
+        {"001001 0x41", ENDAT_CMD_TX_POSITION_SELECT_MEMORY, 0x41, 0},
+        {"011011 0 65535", ENDAT_CMD_TX_POSITION_RX_PARAMETERS, 0, 65535},
+        {"100100 255", ENDAT_CMD_TX_POSITION_TX_PARAMETERS, 255, 0}
     };
     for (size_t i = 0; i < sizeof valid / sizeof valid[0]; ++i) {
         endat_cli_command_t parsed = endat_cli_parse(valid[i].input);
@@ -39,7 +47,8 @@ static void test_parser(void)
     const char *invalid[] = {
         "read -1", "write 0 -3", "read 0x", "select 0xAG", "read 123junk",
         "read 9999999999999999999999999999999999999", "read 256", "write 1 65536",
-        "write 1", "read 0 1", "position 1", "unknown", "trace", "trace yes", "exit now"
+        "write 1", "read 0 1", "position 1", "unknown", "trace", "trace yes", "exit now",
+        "00011", "0001110", "000000", "000111 1", "read 0b", "read 0b102", "read 0b+1"
     };
     for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
         assert(endat_cli_parse(invalid[i]).kind == ENDAT_CLI_INVALID);
@@ -52,6 +61,8 @@ static void test_parser(void)
     assert(endat_cli_parse("trace on").enabled);
     assert(!endat_cli_parse("step off").enabled);
     assert(endat_cli_parse("quit").kind == ENDAT_CLI_EXIT);
+    endat_cli_command_t missing = endat_cli_parse("001110");
+    assert(missing.kind == ENDAT_CLI_INVALID && strcmp(missing.usage, "select <mrs>") == 0);
 }
 
 static void test_cli_ack_failure(endat_sim_fault_e fault, endat_status_e expected)

@@ -62,6 +62,13 @@ static bool parse_number(const char *token, unsigned long limit, uint16_t *value
         return false;
     }
     int base = token[0] == '0' && (token[1] == 'x' || token[1] == 'X') ? 16 : 10;
+    if (token[0] == '0' && (token[1] == 'b' || token[1] == 'B')) {
+        base = 2;
+        token += 2;
+        if (*token != '0' && *token != '1') {
+            return false;
+        }
+    }
     char *end;
     errno = 0;
     unsigned long number = strtoul(token, &end, base);
@@ -88,14 +95,28 @@ endat_cli_command_t endat_cli_parse(const char *line)
         result.kind = ENDAT_CLI_EMPTY;
         return result;
     }
+    size_t bit_count = strspn(name, "01");
+    bool binary_command = name[bit_count] == '\0';
+    unsigned int code = 0U;
+    if (binary_command) {
+        if (bit_count != ENDAT_COMMAND_BITS) {
+            result.error = "A binary command must contain exactly six bits.";
+            return result;
+        }
+        for (size_t bit = 0U; bit < bit_count; ++bit) {
+            code = (code << 1U) | (unsigned int)(name[bit] - '0');
+        }
+    }
     size_t i;
     for (i = 0U; i < sizeof commands / sizeof commands[0]; ++i) {
-        if (strcmp(name, commands[i].name) == 0) {
+        if (binary_command ? commands[i].kind == ENDAT_CLI_PROTOCOL && commands[i].code == code
+                           : strcmp(name, commands[i].name) == 0) {
             break;
         }
     }
     if (i == sizeof commands / sizeof commands[0]) {
-        result.error = "Unknown command. Type help for the command list.";
+        result.error = binary_command ? "Unsupported binary command. Type help for the command list."
+                                      : "Unknown command. Type help for the command list.";
         return result;
     }
     result.usage = commands[i].usage;
@@ -214,6 +235,47 @@ static void print_ai(unsigned int channel, const endat_add_info_t *ai)
            (unsigned int)ai->busy, ((unsigned int)ai->adr_or_data << 8U) | ai->data);
 }
 
+static void print_bits(uint64_t field, unsigned int width)
+{
+    for (unsigned int i = width; i > 0U; --i) {
+        putchar(((field >> (i - 1U)) & 1U) != 0U ? '1' : '0');
+    }
+}
+
+static void print_wire_field(const char *name, uint64_t field, unsigned int width)
+{
+    if (width != 0U) {
+        printf("%s (%u bits): ", name, width);
+        print_bits(field, width);
+        putchar('\n');
+    }
+}
+
+static void print_exchange_bits(const endat_transport_t *transport, unsigned int clocks)
+{
+    unsigned int tx_width = transport->tx_command_nbits;
+    unsigned int sent = clocks < tx_width ? clocks : tx_width;
+    print_wire_field("Master -> encoder command", transport->tx_command >> (tx_width - sent), sent);
+    print_wire_field("Encoder -> master reply", transport->rx_response, transport->rx_response_nbits);
+    print_wire_field("Encoder -> master AI2", transport->rx_add_info2, transport->rx_add_info2_nbits);
+    print_wire_field("Encoder -> master AI1", transport->rx_add_info1, transport->rx_add_info1_nbits);
+
+    /* A supplement can start only after all of the planned reply bits arrived. */
+    if (transport->rx_response_nbits != transport->rx_expected_nbits ||
+        transport->add_info1_expected != transport->add_info1_present ||
+        transport->add_info2_expected != transport->add_info2_present) {
+        return;
+    }
+    unsigned int before_supplement = sent + transport->rx_response_nbits +
+                                     transport->rx_add_info2_nbits + transport->rx_add_info1_nbits;
+    unsigned int width = transport->tx_supplement_nbits;
+    unsigned int sent_supplement = clocks > before_supplement ? clocks - before_supplement : 0U;
+    if (sent_supplement != 0U && sent_supplement <= width) {
+        print_wire_field("Master -> encoder supplement",
+                         transport->tx_supplement >> (width - sent_supplement), sent_supplement);
+    }
+}
+
 static endat_status_e transact(cli_state_t *state, const char *name,
                                endat_device_frame_t frame, bool print)
 {
@@ -234,6 +296,7 @@ static endat_status_e transact(cli_state_t *state, const char *name,
             printf("AI2 bits: %u, AI1 bits: %u\nLogical clocks: %u\n",
                    (unsigned int)transport.rx_add_info2_nbits, (unsigned int)transport.rx_add_info1_nbits,
                    state->last_clocks);
+            print_exchange_bits(&transport, state->last_clocks);
             if (recovery != 0U) printf("BUSY recovery clocks: %u\n", recovery);
         }
         if (status == ENDAT_OK) status = endat_unpack(&packet, &transport);
@@ -354,8 +417,16 @@ void endat_cli_run(const volatile sig_atomic_t *stop)
             if (command.usage != NULL) printf("Usage: %s\n", command.usage);
             break;
         case ENDAT_CLI_HELP:
+            puts("Use a command name or its six-bit alias. Operands accept decimal, 0x hex, or 0b binary.");
             for (size_t i = 0U; i < sizeof commands / sizeof commands[0]; ++i) {
-                printf("  %-26s %s\n", commands[i].usage, commands[i].description);
+                printf("  %-26s ", commands[i].usage);
+                if (commands[i].kind == ENDAT_CLI_PROTOCOL) {
+                    print_bits((uint64_t)commands[i].code, ENDAT_COMMAND_BITS);
+                    printf("  ");
+                } else {
+                    printf("        ");
+                }
+                puts(commands[i].description);
             }
             break;
         case ENDAT_CLI_STATUS: {

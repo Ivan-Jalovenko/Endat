@@ -20,6 +20,12 @@ bool endat_is_position_22(endat_cmd_e command)
            command == ENDAT_CMD_TX_POSITION_TX_PARAMETERS;
 }
 
+bool endat_is_parameter_22(endat_cmd_e command)
+{
+    return command == ENDAT_CMD_TX_POSITION_RX_PARAMETERS ||
+           command == ENDAT_CMD_TX_POSITION_TX_PARAMETERS;
+}
+
 uint16_t endat_supplement_nbits(endat_cmd_e command)
 {
     switch (command) {
@@ -172,6 +178,7 @@ endat_status_e endat_pack(const endat_packet_t *packet, endat_transport_t *reque
     request->tx_command = command;
     request->tx_command_nbits = nbits;
     request->command = packet->cmd.command;
+    request->intended_request = packet->cmd;
     return ENDAT_OK;
 }
 
@@ -243,6 +250,9 @@ endat_status_e endat_unpack(endat_packet_t *packet, const endat_transport_t *res
     packet->parameter_present = false;
     packet->add_info1_present = false;
     packet->add_info2_present = false;
+    if (response->transfer_attempted && !response->transaction_complete) {
+        return ENDAT_ERR_INCOMPLETE_CMD;
+    }
 
     bool version22 = endat_is_position_22(packet->cmd.command);
     uint16_t payload_bits;

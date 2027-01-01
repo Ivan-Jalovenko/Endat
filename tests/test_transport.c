@@ -39,6 +39,7 @@ static endat_packet_t exchange(endat_cmd_e command, uint16_t address, uint16_t v
     assert(endat_pack(&packet, &transport) == ENDAT_OK);
     assert(transport.rx_response_nbits == 0U);
     assert(endat_transfer(&transport) == ENDAT_OK);
+    assert(transport.transfer_attempted && transport.transaction_complete);
     assert(transport.rx_response_nbits == transport.rx_expected_nbits);
     assert(endat_sim_clock_count() == expected_clocks);
     assert(endat_unpack(&packet, &transport) == ENDAT_OK); /* Includes CRC verification. */
@@ -124,6 +125,15 @@ static endat_packet_t select_mrs(uint16_t mrs, unsigned int clocks)
     return exchange(ENDAT_CMD_TX_POSITION_SELECT_MEMORY, mrs, 0U, clocks);
 }
 
+static void check_parameter_result(endat_cmd_e command, uint16_t range, uint16_t address,
+                                   uint16_t value)
+{
+    endat_pending_parameter_t result = endat_sim_parameter_result();
+    assert(result.status == ENDAT_OK && result.command == command);
+    assert(result.range == range && result.address == address);
+    assert(result.lsb_received && result.msb_received && result.received_value == value);
+}
+
 static void test_endat22(void)
 {
     pid_t pid = start_encoder(ENDAT_POSITION_MINIMUM);
@@ -158,20 +168,28 @@ static void test_endat22(void)
     assert(packet.add_info1.info == 7U && packet.add_info1.adr_or_data == 0xA1U);
     (void)select_mrs(ENDAT_MRS_AI1_ACK_MEM_CONTENT_LSB, 88U);
     packet = exchange(ENDAT_CMD_TX_POSITION_RX_PARAMETERS, 0x96U, 0xABCDU, 104U);
-    assert(packet.add_info1.busy && !packet.parameter_present);
+    assert(!packet.add_info1.busy && packet.add_info1.info == 0U && !packet.parameter_present);
+    assert(endat_sim_parameter_result().status == ENDAT_ERR_ACK_PENDING);
     packet = exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 79U);
     assert(!packet.add_info1.busy && packet.add_info1.adr_or_data == 0x96U);
     assert(packet.add_info1.data == 0xCDU);
+    assert(endat_sim_parameter_result().lsb_received && !endat_sim_parameter_result().msb_received);
+    (void)select_mrs(ENDAT_MRS_AI1_ACK_MEM_CONTENT_MSB, 88U);
+    (void)exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 79U);
+    check_parameter_result(ENDAT_CMD_TX_POSITION_RX_PARAMETERS, 0xA1U, 0x96U, 0xABCDU);
     packet = exchange(ENDAT_CMD_TX_PARAMETERS, 0x96U, 0U, 60U);
     assert(packet.parameter_present && packet.parameter.value == 0xABCDU);
     (void)exchange(ENDAT_CMD_RX_PARAMETERS, 0x97U, 0x5432U, 60U);
+    (void)select_mrs(ENDAT_MRS_AI1_ACK_MEM_CONTENT_LSB, 88U);
     packet = exchange(ENDAT_CMD_TX_POSITION_TX_PARAMETERS, 0x97U, 0U, 88U);
     assert(packet.add_info1.adr_or_data == 0x96U && packet.add_info1.data == 0xCDU);
+    assert(!endat_sim_parameter_result().lsb_received && !endat_sim_parameter_result().msb_received);
     packet = select_mrs(ENDAT_MRS_AI1_ACK_MEM_CONTENT_MSB, 88U);
     assert(packet.add_info1.adr_or_data == 0x97U && packet.add_info1.data == 0x32U);
     packet = exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 79U);
     assert(packet.add_info1.info == 6U && packet.add_info1.adr_or_data == 0x97U);
     assert(packet.add_info1.data == 0x54U);
+    check_parameter_result(ENDAT_CMD_TX_POSITION_TX_PARAMETERS, 0xA1U, 0x97U, 0x5432U);
 
     (void)select_mrs(ENDAT_MRS_AI1_DIAGNOSIS, 88U);
     packet = select_mrs(ENDAT_MRS_AI2_COMMUTATION, 88U);
@@ -186,21 +204,200 @@ static void test_endat22(void)
     assert(packet.add_info2.info == 18U && packet.add_info2.data == 0x78U);
     (void)select_mrs(ENDAT_MRS_AI1_ACK_MEM_CONTENT_MSB, 88U);
 
-    /* 250 rounds of four different commands with a persistent AI selection. */
-    for (unsigned int i = 0U; i < 250U; ++i) {
+    /* Each round confirms both parameter operations before submitting another. */
+    for (unsigned int i = 0U; i < 125U; ++i) {
+        uint16_t value = (uint16_t)((i << 8U) | 0x5AU);
         (void)exchange(ENDAT_CMD_TX_POSITION, 0U, 0U, 48U);
+        (void)select_mrs(ENDAT_MRS_AI1_ACK_MEM_CONTENT_LSB, 88U);
         (void)exchange(ENDAT_CMD_TX_POSITION_RX_PARAMETERS, 0x97U,
-                       (uint16_t)((i << 8U) | 0x5AU), 104U);
+                       value, 104U);
+        (void)select_mrs(ENDAT_MRS_AI1_ACK_MEM_CONTENT_MSB, 88U);
+        (void)exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 79U);
+        check_parameter_result(ENDAT_CMD_TX_POSITION_RX_PARAMETERS, 0xA1U, 0x97U, value);
         (void)exchange(ENDAT_CMD_TX_POSITION_TX_PARAMETERS, 0x97U, 0U, 88U);
-        packet = exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 79U);
-        assert(packet.add_info1_present && !packet.add_info2_present);
-        assert(packet.add_info1.adr_or_data == 0x97U && packet.add_info1.data == i);
+        (void)select_mrs(ENDAT_MRS_AI1_ACK_MEM_CONTENT_LSB, 88U);
+        (void)exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 79U);
+        check_parameter_result(ENDAT_CMD_TX_POSITION_TX_PARAMETERS, 0xA1U, 0x97U, value);
+        (void)select_mrs(ENDAT_MRS_AI1_ACK_MEM_CONTENT_MSB, 88U);
     }
     check_cleanup(pid, 0);
 
     pid = start_encoder(ENDAT_POSITION_MAXIMUM);
     packet = exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 49U);
     assert(packet.pos.pos_one_revol == 524287U && packet.pos.rev_counter == 65535U);
+    check_cleanup(pid, 0);
+}
+
+static void test_busy_and_overlap(void)
+{
+    pid_t pid = endat_sim_start((endat_sim_options_t){.quiet = true, .initial_busy_replies = 2U});
+    assert(pid > 0);
+    (void)select_mrs(ENDAT_MRS_AI2_NOP, 58U);
+    endat_packet_t write = {.cmd = {ENDAT_CMD_TX_POSITION_RX_PARAMETERS, 0x96U, 0x1234U}};
+    endat_packet_t read = {.cmd = {ENDAT_CMD_TX_POSITION_TX_PARAMETERS, 0x96U, 0U}};
+    endat_transport_t transport;
+    assert(endat_pack(&write, &transport) == ENDAT_OK);
+    assert(endat_transfer(&transport) == ENDAT_ERR_BUSY);
+    assert(endat_sim_clock_count() == 79U && !transport.transaction_complete);
+    assert(endat_unpack(&write, &transport) == ENDAT_ERR_INCOMPLETE_CMD && !write.pos_present);
+    assert(endat_pack(&read, &transport) == ENDAT_OK);
+    assert(endat_transfer(&transport) == ENDAT_ERR_BUSY);
+    assert(endat_sim_clock_count() == 0U && !transport.transaction_complete);
+
+    endat_packet_t legacy = {.cmd = {ENDAT_CMD_TX_PARAMETERS, 0x96U, 0U}};
+    assert(endat_pack(&legacy, &transport) == ENDAT_OK);
+    assert(endat_transfer(&transport) == ENDAT_ERR_BUSY && endat_sim_clock_count() == 0U);
+    endat_packet_t poll = exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 79U);
+    assert(poll.add_info2.busy);
+    poll = exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 79U);
+    assert(!poll.add_info2.busy);
+    legacy = exchange(ENDAT_CMD_TX_PARAMETERS, 0x96U, 0U, 60U);
+    assert(legacy.parameter_present && legacy.parameter.value == 0U);
+
+    assert(endat_pack(&write, &transport) == ENDAT_OK);
+    assert(endat_transfer(&transport) == ENDAT_OK && transport.transaction_complete);
+    assert(endat_sim_clock_count() == 104U);
+    assert(endat_sim_parameter_result().status == ENDAT_ERR_ACK_PENDING);
+    assert(endat_pack(&read, &transport) == ENDAT_OK);
+    assert(endat_transfer(&transport) == ENDAT_ERR_ACK_PENDING && endat_sim_clock_count() == 0U);
+    endat_pending_parameter_t pending = endat_sim_parameter_result();
+    assert(pending.command == write.cmd.command && pending.expected_value == 0x1234U);
+    assert(!pending.lsb_received && !pending.msb_received);
+    (void)select_mrs(ENDAT_MRS_AI1_ACK_MEM_CONTENT_LSB, 88U);
+    (void)select_mrs(ENDAT_MRS_AI1_ACK_MEM_CONTENT_MSB, 118U);
+    (void)exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 109U);
+    check_parameter_result(write.cmd.command, 0U, 0x96U, 0x1234U);
+    check_cleanup(pid, 0);
+    assert(endat_sim_parameter_result().status == ENDAT_ERR_INCOMPLETE_CMD);
+    assert(!endat_sim_ai_config().add_info1_enabled && !endat_sim_ai_config().add_info2_enabled);
+
+    pid = endat_sim_start((endat_sim_options_t){.quiet = true, .initial_busy_replies = 1U});
+    assert(pid > 0);
+    (void)select_mrs(ENDAT_MRS_AI1_NOP, 58U);
+    assert(endat_pack(&read, &transport) == ENDAT_OK);
+    assert(endat_transfer(&transport) == ENDAT_ERR_BUSY && endat_sim_clock_count() == 79U);
+    assert(!transport.transaction_complete);
+    (void)exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 79U);
+    assert(endat_transfer(&transport) == ENDAT_OK && endat_sim_clock_count() == 88U);
+    assert(endat_sim_parameter_result().status == ENDAT_ERR_ACK_PENDING);
+    check_cleanup(pid, 0);
+}
+
+static void test_ack_failure(endat_sim_fault_e fault, endat_status_e expected)
+{
+    pid_t pid = endat_sim_start((endat_sim_options_t){.quiet = true, .fault = fault});
+    assert(pid > 0);
+    (void)select_mrs(ENDAT_MRS_AI1_ACK_MEM_CONTENT_LSB, 58U);
+    (void)exchange(ENDAT_CMD_TX_POSITION_RX_PARAMETERS, 0x96U, 0xABCDU, 104U);
+    endat_packet_t poll = {.cmd.command = ENDAT_CMD_TX_POSITION_WITH_INFO};
+    endat_transport_t transport;
+    assert(endat_pack(&poll, &transport) == ENDAT_OK);
+    unsigned int attempts = 0U;
+    endat_status_e status;
+    do {
+        status = endat_transfer(&transport);
+        ++attempts;
+        assert(transport.transaction_complete);
+    } while (status == ENDAT_OK && attempts < 16U);
+    assert(status == expected && endat_sim_parameter_result().status == expected);
+    assert(attempts == (expected == ENDAT_ERR_ACK_MISSING ? 16U : 1U));
+    assert(!endat_sim_parameter_result().lsb_received && !endat_sim_parameter_result().msb_received);
+    (void)exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 79U);
+    check_cleanup(pid, 0);
+}
+
+static void test_integrity_and_recovery(void)
+{
+    pid_t pid = endat_sim_start((endat_sim_options_t){
+        .quiet = true, .position = ENDAT_POSITION_MINIMUM, .fault = ENDAT_SIM_POSITION_BAD_CRC
+    });
+    assert(pid > 0);
+    endat_packet_t poll = {.cmd.command = ENDAT_CMD_TX_POSITION_WITH_INFO};
+    endat_transport_t transport;
+    assert(endat_pack(&poll, &transport) == ENDAT_OK);
+    assert(endat_transfer(&transport) == ENDAT_ERR_CRC_MISMATCH);
+    assert(endat_sim_clock_count() == 49U && !transport.transaction_complete);
+    assert(endat_transfer(&transport) == ENDAT_OK && transport.transaction_complete);
+    assert(endat_unpack(&poll, &transport) == ENDAT_OK && poll.pos_present);
+    transport.tx_command_nbits = 5U;
+    assert(endat_transfer(&transport) == ENDAT_ERR_INVALID_LENGTH);
+    assert(!transport.transaction_complete && transport.rx_response_nbits == 0U);
+    assert(endat_unpack(&poll, &transport) == ENDAT_ERR_INCOMPLETE_CMD && !poll.pos_present);
+
+    const struct { endat_cmd_e command; uint32_t mask; } cases[] = {
+        {ENDAT_CMD_TX_POSITION_SELECT_MEMORY, 1U},
+        {ENDAT_CMD_TX_POSITION_RX_PARAMETERS, UINT32_C(1) << 16U},
+        {ENDAT_CMD_TX_POSITION_RX_PARAMETERS, 1U},
+        {ENDAT_CMD_TX_POSITION_TX_PARAMETERS, 1U}
+    };
+    for (size_t i = 0U; i < sizeof cases / sizeof cases[0]; ++i) {
+        endat_packet_t request = {.cmd = {cases[i].command, 0xA1U, 0x1234U}};
+        assert(endat_pack(&request, &transport) == ENDAT_OK);
+        transport.tx_supplement ^= cases[i].mask;
+        assert(endat_transfer(&transport) == ENDAT_ERR_INVALID_SUPPLEMENT);
+        assert(endat_sim_clock_count() == 0U && !transport.transaction_complete);
+    }
+    endat_packet_t selection = {.cmd = {ENDAT_CMD_TX_POSITION_SELECT_MEMORY, 0x40U, 0U}};
+    assert(endat_pack(&selection, &transport) == ENDAT_OK);
+    --transport.tx_supplement_nbits;
+    assert(endat_transfer(&transport) == ENDAT_ERR_INVALID_SUPPLEMENT);
+    assert(endat_sim_clock_count() == 0U && !transport.transaction_complete);
+    check_position(0U, 0U);
+    check_cleanup(pid, 0);
+
+    pid = endat_sim_start((endat_sim_options_t){.quiet = true, .interrupt_at_clock = 51U});
+    assert(pid > 0);
+    endat_packet_t write = {.cmd = {ENDAT_CMD_TX_POSITION_RX_PARAMETERS, 0x96U, 0xABCDU}};
+    assert(endat_pack(&write, &transport) == ENDAT_OK);
+    assert(endat_transfer(&transport) == ENDAT_ERR_TRANSPORT);
+    assert(endat_sim_clock_count() == 50U && transport.rx_response_nbits == 43U);
+    assert(!transport.transaction_complete);
+    assert(endat_unpack(&write, &transport) == ENDAT_ERR_INCOMPLETE_CMD && !write.pos_present);
+    assert(endat_sim_parameter_result().status == ENDAT_ERR_INCOMPLETE_CMD);
+    assert(endat_pack(&poll, &transport) == ENDAT_OK);
+    assert(endat_transfer(&transport) == ENDAT_ERR_TRANSPORT && endat_sim_clock_count() == 0U);
+    check_cleanup(pid, -1);
+}
+
+static void test_busy_memory_selection(void)
+{
+    pid_t pid = endat_sim_start((endat_sim_options_t){.quiet = true, .initial_busy_replies = 1U});
+    assert(pid > 0);
+    (void)select_mrs(ENDAT_MRS_AI1_NOP, 58U);
+    endat_packet_t packet = {.cmd = {ENDAT_CMD_TX_POSITION_SELECT_MEMORY, 0xA1U, 0U}};
+    endat_transport_t transport;
+    assert(endat_pack(&packet, &transport) == ENDAT_OK);
+    assert(endat_transfer(&transport) == ENDAT_ERR_BUSY);
+    assert(endat_sim_clock_count() == 79U && endat_sim_state().range == 0U);
+    assert(!transport.transaction_complete && endat_sim_state().active);
+    (void)exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 79U);
+    assert(endat_transfer(&transport) == ENDAT_OK);
+    assert(endat_sim_clock_count() == 88U && endat_sim_state().range == 0xA1U);
+    check_cleanup(pid, 0);
+}
+
+static void test_busy_observation_recovery(bool ai1, unsigned int busy_replies, bool expect_busy)
+{
+    pid_t pid = endat_sim_start((endat_sim_options_t){.quiet = true, .initial_busy_replies = busy_replies});
+    assert(pid > 0);
+    (void)select_mrs(ai1 ? ENDAT_MRS_AI1_NOP : ENDAT_MRS_AI2_NOP, 58U);
+    endat_packet_t reply = select_mrs(ai1 ? ENDAT_MRS_AI1_NO_MORE : ENDAT_MRS_AI2_NO_MORE, 88U);
+    assert(ai1 ? reply.add_info1.busy : reply.add_info2.busy);
+    assert(!endat_sim_ai_config().add_info1_enabled && !endat_sim_ai_config().add_info2_enabled);
+    (void)exchange(ENDAT_CMD_TX_POSITION_WITH_INFO, 0U, 0U, 49U);
+    assert(endat_sim_state().busy_observed && endat_sim_state().busy && !endat_sim_state().busy_current);
+    endat_packet_t write = {.cmd = {ENDAT_CMD_RX_PARAMETERS, 0x96U, 0xABCDU}};
+    endat_transport_t transport;
+    assert(endat_pack(&write, &transport) == ENDAT_OK);
+    assert(endat_transfer(&transport) == (expect_busy ? ENDAT_ERR_BUSY : ENDAT_OK));
+    assert(endat_sim_clock_count() == (expect_busy ? 0U : 60U));
+    assert(endat_sim_recovery_clock_count() == (expect_busy ? 462U : 304U));
+    assert(!endat_sim_ai_config().add_info1_enabled && !endat_sim_ai_config().add_info2_enabled);
+    assert(endat_sim_state().active);
+    if (!expect_busy) {
+        reply = exchange(ENDAT_CMD_TX_PARAMETERS, 0x96U, 0U, 60U);
+        assert(reply.parameter.value == 0xABCDU);
+    }
     check_cleanup(pid, 0);
 }
 
@@ -217,6 +414,15 @@ int main(void)
     check_cleanup(pid, 0);
     test_errors();
     test_endat22();
+    test_busy_and_overlap();
+    test_ack_failure(ENDAT_SIM_ACK_WRONG_ADDRESS, ENDAT_ERR_ACK_MISMATCH);
+    test_ack_failure(ENDAT_SIM_ACK_WRONG_VALUE, ENDAT_ERR_ACK_MISMATCH);
+    test_ack_failure(ENDAT_SIM_ACK_OMIT, ENDAT_ERR_ACK_MISSING);
+    test_integrity_and_recovery();
+    test_busy_memory_selection();
+    test_busy_observation_recovery(true, 2U, false);
+    test_busy_observation_recovery(false, 2U, false);
+    test_busy_observation_recovery(false, 100U, true);
     puts("Transport tests passed (including 1,000 consecutive mixed requests).");
     return 0;
 }

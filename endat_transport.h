@@ -18,6 +18,7 @@ typedef struct {
 
 struct endat_transport {
     endat_cmd_e command;
+    endat_device_frame_t intended_request; /* Original command and operands from pack. */
 
     uint32_t tx_command;
     uint32_t tx_supplement;
@@ -40,10 +41,13 @@ struct endat_transport {
     bool add_info2_present;
     bool add_info1_expected;
     bool add_info2_expected;
+    bool transfer_attempted; /* Standalone codec fixtures do not use the transport. */
+    bool transaction_complete; /* All required wire phases finished and were validated. */
 };
 
 /* Protocol layout shared by the independent master and encoder. */
 bool endat_is_position_22(endat_cmd_e command);
+bool endat_is_parameter_22(endat_cmd_e command);
 uint16_t endat_supplement_nbits(endat_cmd_e command);
 /* Returns 0 for parameter memory, 1/2 for AI channels, and -1 for unsupported AI MRS. */
 int endat_mrs_channel(uint16_t mrs);

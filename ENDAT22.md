@@ -22,7 +22,41 @@ An 0x09 transaction selecting AI2 NOP sends the six-bit command, captures the po
 | MRS acknowledgement | Last selected parameter memory range in the address/data byte, with zero filler |
 | Memory acknowledgement LSB or MSB | Parameter address followed by the corresponding byte of the last completed EnDat 2.2 parameter operation |
 
-The simulator uses WRN=0 and RM=1. The transmitted five-bit identifier uses the low five bits of the selected AI MRS code. Sensor words are fixtures without physical units. Parameter transfers use the existing zero-initialized memory banks. Parameter writes and read snapshots happen after the supplement, and AI1 can report the result on a later transaction. The simulator has no EEPROM delay, and an unavailable parameter acknowledgement is modeled with BUSY=1 and zero data bytes. The general MRS selection acknowledges the selected memory bank separately from the configuration of AI channels.
+The simulator uses WRN=0 and RM=1. The transmitted five-bit identifier uses the low five bits of the selected AI MRS code. Sensor words are fixtures without physical units. Parameter transfers use the existing zero-initialized memory banks. The general MRS selection acknowledges the selected memory bank separately from the configuration of AI channels.
+
+## Parameter integrity and completion
+
+The packer saves the intended command, address or MRS, and write value separately from the encoded fields. The master validates the prepared bits against those operands before the first clock.
+
+When AI reports BUSY, keep polling with the position-only command until an AI block reports BUSY clear. A parameter mode command can reveal BUSY in its reply before sending its supplement. In that case this simulation ends the exchange at the last response bit. The encoder expects a new command and the master verifies that boundary before returning `ENDAT_ERR_BUSY`. An idle encoder with no acknowledgement sends an AI1 NOP with BUSY clear. This fallback and the exact behavior when BUSY first appears inside a parameter exchange are simulation conventions. The public documentation establishes the rule to wait until BUSY is clear before accessing memory. [HEIDENHAIN protocol overview, parameter transmission sequence](https://www.heidenhain.us/addl-materials/enews/stories_1012/EnDat.pdf#page=13)
+
+A complete parameter exchange puts the operation in `ENDAT_ERR_ACK_PENDING`. Read the result with `endat_sim_parameter_result()`. Request AI1 LSB (0x45) and MSB (0x46) in later exchanges and inspect the resulting status. The master checks the address and saved memory range, validates write bytes against the original value, and assembles read bytes in either order. The position reply that precedes a new supplement cannot acknowledge that operation. The encoder replaces the previous acknowledgement when it receives the new supplement. The wire format in this model has no transaction ID or range in its acknowledgement bytes, so it relies on one outstanding operation, stable bank selection, and this replacement rule. There is no modeled EEPROM latency in ordinary operation.
+
+After 16 subsequent EnDat 2.2 replies without both bytes, the result becomes `ENDAT_ERR_ACK_MISSING`. A timeout reporting missing acknowledgement does not determine whether a write happened. The simulator never retries a write. In-flight parameter operations and AI configuration reset on session restart.
+
+A position-only CRC error is recoverable if the encoder has returned to the next-command boundary. Synchronization loss or an interrupted supplement requires restarting the session. `transaction_complete` describes successful framing of the current exchange, and the parameter result describes a separate acknowledgement outcome. Standalone codec fixtures can still decode captured replies directly.
+
+## Interactive master
+
+On Linux, use `make` and `./endat_sim` (or `make run`). Trace and manual stepping start off. The switches `--trace`, `--quiet`, and `--step` set the initial modes. Run `make test` for the noninteractive regression suite.
+
+| Commands | Purpose |
+|---|---|
+| `position`, `position22` | Read position in EnDat 2.1 or 2.2 |
+| `select <mrs>`, `select22 <mrs>` | Select a memory range or, with `select22`, configure AI |
+| `write <address> <value>`, `write22 <address> <value>` | Write and confirm a parameter |
+| `read <address>`, `read22 <address>` | Read and confirm a parameter |
+| `help`, `status`, `mrs`, `pending` | Show commands, runtime state, supported selections, or the latest acknowledgement |
+| `trace on`, `trace off`, `step on`, `step off` | Change logging and manual stepping during the session |
+| `exit`, `quit` | Stop the session and reap the encoder. EOF and Ctrl+C also initiate shutdown. |
+
+The CLI validates exact argument counts and ranges before packing. It accepts decimal (including leading zeros) and hexadecimal with a `0x` prefix. A command line is limited to 128 characters. An empty line during manual stepping advances one clock. The same encoder process keeps memory, position generation, BUSY state and AI configuration across commands. A desynchronized session can be exited and relaunched explicitly, which starts a new simulated memory session.
+
+The CLI saves AI1, selects the LSB acknowledgement and obtains a fresh readiness observation when needed. It submits the operation once, switches to the MSB acknowledgement after collecting the LSB, and reports the confirmed value or the actual pending/error state. It restores the previous AI1 selection when the session remains synchronized. AI2 is independent. The operation total includes readiness polling, AI1 selection and restoration, the parameter transaction, and acknowledgement polling.
+
+Ordinary `select22` memory operations now defer their supplement on a BUSY reply. AI configuration selections remain available so the master can establish or restore a status channel. The simulator signals in shared memory whether an 0x09 exchange permits BUSY cancellation, because the encoder cannot distinguish memory selection from AI configuration before it sees the MRS byte. This cancellation signal is specific to the simulator.
+
+If BUSY was observed and both AI channels are disabled, the master temporarily enables AI1 NOP, polls up to four position replies, and restores AI1 to disabled. It submits the memory request only after a validated BUSY-clear observation. Recovery clocks are reported separately from the request clocks. When an AI channel is already enabled and BUSY was observed, ordinary memory commands return BUSY until a position poll updates the observation.
 
 ## Protocol references and verification limits
 

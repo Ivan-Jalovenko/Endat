@@ -22,6 +22,10 @@ typedef struct {
     uint16_t ack_address;
     uint16_t ack_value;
     bool parameter_ack_available;
+    bool reply_busy;
+    bool defer_selection_on_busy;
+    unsigned int busy_replies;
+    endat_sim_fault_e fault;
     encoder_phase_e phase;
     endat_cmd_e command;
     uint32_t request;
@@ -108,7 +112,7 @@ static uint64_t make_reply(uint64_t payload, uint16_t payload_bits, bool leading
 static uint32_t make_ai(const encoder_t *encoder, uint16_t mrs)
 {
     uint16_t data = 0U;
-    bool busy = false;
+    uint16_t identifier = mrs & 0x1FU;
     switch (mrs) {
     case ENDAT_MRS_AI1_DIAGNOSIS:
         data = 0x125AU;
@@ -127,21 +131,21 @@ static uint32_t make_ai(const encoder_t *encoder, uint16_t mrs)
         break;
     case ENDAT_MRS_AI1_ACK_MEM_CONTENT_LSB:
     case ENDAT_MRS_AI1_ACK_MEM_CONTENT_MSB:
-        /* There is no EEPROM delay, but no acknowledgement exists until a
-           parameter supplement has actually finished. */
-        busy = !encoder->parameter_ack_available;
-        if (!busy) {
+        if (encoder->parameter_ack_available && !encoder->reply_busy) {
             uint16_t byte = mrs == ENDAT_MRS_AI1_ACK_MEM_CONTENT_LSB ?
                             (uint16_t)(encoder->ack_value & 0xFFU) : encoder->ack_value >> 8U;
             data = (uint16_t)((encoder->ack_address << 8U) | byte);
+        } else {
+            /* An unavailable acknowledgement is an AI1 NOP in this model. */
+            identifier = 0U;
         }
         break;
     default: /* NOP carries status and the identifier, with zero filler. */
         break;
     }
 
-    uint32_t payload = (UINT32_C(1) << 22U) | ((uint32_t)busy << 21U) |
-                       ((uint32_t)(mrs & 0x1FU) << 16U) | data;
+    uint32_t payload = (UINT32_C(1) << 22U) | ((uint32_t)encoder->reply_busy << 21U) |
+                       ((uint32_t)identifier << 16U) | data;
     return (uint32_t)make_reply(payload, ENDAT_AI_PAYLOAD_BITS, false);
 }
 
@@ -161,6 +165,11 @@ static void prepare_response(encoder_t *encoder)
     endat_cmd_e command = (endat_cmd_e)(request >> (received_bits - ENDAT_COMMAND_BITS));
     encoder->command = command;
     bool version22 = endat_is_position_22(command);
+    encoder->reply_busy = version22 && encoder->busy_replies != 0U &&
+                          (encoder->ai.add_info1_enabled || encoder->ai.add_info2_enabled);
+    if (encoder->reply_busy) {
+        --encoder->busy_replies;
+    }
     uint64_t payload;
     uint16_t payload_bits;
     if (command == ENDAT_CMD_TX_POSITION || version22) {
@@ -189,6 +198,10 @@ static void prepare_response(encoder_t *encoder)
     }
 
     encoder->response = make_reply(payload, payload_bits, true);
+    if (command == ENDAT_CMD_TX_POSITION_WITH_INFO && encoder->fault == ENDAT_SIM_POSITION_BAD_CRC) {
+        encoder->response ^= 1U;
+        encoder->fault = ENDAT_SIM_NO_FAULT;
+    }
     encoder->response_bits_left = (uint16_t)(1U + payload_bits + ENDAT_CRC_BITS);
     encoder->phase = TX_MAIN;
 }
@@ -227,9 +240,12 @@ static bool receive_supplement(encoder_t *encoder, bool bit)
         if (write) {
             *value = (uint16_t)request;
         }
-        encoder->ack_address = address;
-        encoder->ack_value = *value;
-        encoder->parameter_ack_available = true;
+        /* Replace the old acknowledgement only after the new supplement. */
+        encoder->ack_address = encoder->fault == ENDAT_SIM_ACK_WRONG_ADDRESS ?
+                               (uint16_t)(address ^ 1U) : address;
+        encoder->ack_value = encoder->fault == ENDAT_SIM_ACK_WRONG_VALUE ?
+                             (uint16_t)(*value ^ 1U) : *value;
+        encoder->parameter_ack_available = encoder->fault != ENDAT_SIM_ACK_OMIT;
     }
     return true;
 }
@@ -247,7 +263,13 @@ static void advance_response(encoder_t *encoder)
         encoder->response = encoder->ai1_response;
         encoder->response_bits_left = ENDAT_AI_BLOCK_BITS;
     } else {
-        encoder->phase = endat_supplement_nbits(encoder->command) == 0U ?
+        /* BUSY on DATA ends a parameter exchange at the last response bit.
+           Both sides omit the supplement and can send another command. */
+        bool busy_memory = encoder->reply_busy &&
+                           (endat_is_parameter_22(encoder->command) ||
+                            (encoder->command == ENDAT_CMD_TX_POSITION_SELECT_MEMORY &&
+                             encoder->defer_selection_on_busy));
+        encoder->phase = busy_memory || endat_supplement_nbits(encoder->command) == 0U ?
                          RX_COMMAND : RX_SUPPLEMENT;
     }
 }
@@ -268,6 +290,7 @@ static void process_line(encoder_t *encoder, endat_shared_t *shared)
     }
 
     if (encoder->phase == RX_COMMAND && encoder->received_bits != 0U) {
+        encoder->defer_selection_on_busy = shared->defer_selection_on_busy;
         prepare_response(encoder);
     }
     if (encoder->response_bits_left == 0U) {
@@ -286,7 +309,10 @@ static void process_line(encoder_t *encoder, endat_shared_t *shared)
 
 int endat_encoder_run(endat_shared_t *shared, endat_sim_options_t options)
 {
-    encoder_t encoder = {.random_state = options.seed, .position = options.position};
+    encoder_t encoder = {
+        .random_state = options.seed, .position = options.position,
+        .busy_replies = options.initial_busy_replies, .fault = options.fault
+    };
     for (;;) {
         int result;
         do {
@@ -299,6 +325,7 @@ int endat_encoder_run(endat_shared_t *shared, endat_sim_options_t options)
             return 0;
         }
         process_line(&encoder, shared);
+        shared->command_ready = encoder.phase == RX_COMMAND && encoder.received_bits == 0U;
         if (sem_post(&shared->step_complete) == -1) {
             return 1;
         }

@@ -4,9 +4,7 @@
 #include <stddef.h>
 
 #define START_BITS             1U
-#define F1_BITS                1U
 #define PARAMETER_PAYLOAD_BITS (ENDAT_ADDRESS_BITS + ENDAT_PARAMETER_BITS)
-#define POSITION_PAYLOAD_BITS  (F1_BITS + ENDAT_POSITION_BITS)
 #define CRC_MASK              ((1U << ENDAT_CRC_BITS) - 1U)
 #define CRC_POLYNOMIAL         0x0BU
 #define ADDRESS_MASK          ((UINT32_C(1) << ENDAT_ADDRESS_BITS) - 1U)
@@ -37,6 +35,32 @@ uint16_t endat_supplement_nbits(endat_cmd_e command)
     default:
         return 0U;
     }
+}
+
+endat_status_e endat_command_lengths(endat_cmd_e command, uint16_t *tx_bits, uint16_t *rx_bits)
+{
+    switch (command) {
+    case ENDAT_CMD_TX_POSITION:
+        *tx_bits = ENDAT_COMMAND_BITS;
+        *rx_bits = ENDAT_POSITION_REPLY_BITS;
+        break;
+    case ENDAT_CMD_TX_POSITION_WITH_INFO:
+    case ENDAT_CMD_TX_POSITION_SELECT_MEMORY:
+    case ENDAT_CMD_TX_POSITION_RX_PARAMETERS:
+    case ENDAT_CMD_TX_POSITION_TX_PARAMETERS:
+        *tx_bits = ENDAT_COMMAND_BITS;
+        *rx_bits = ENDAT_POSITION_22_REPLY_BITS;
+        break;
+    case ENDAT_CMD_SELECT_MEMORY:
+    case ENDAT_CMD_RX_PARAMETERS:
+    case ENDAT_CMD_TX_PARAMETERS:
+        *tx_bits = ENDAT_COMMAND_BITS + PARAMETER_PAYLOAD_BITS;
+        *rx_bits = ENDAT_PARAMETER_REPLY_BITS;
+        break;
+    default:
+        return ENDAT_ERR_UNSUPPORTED_CMD;
+    }
+    return ENDAT_OK;
 }
 
 int endat_mrs_channel(uint16_t mrs)
@@ -119,14 +143,15 @@ endat_status_e endat_pack(const endat_packet_t *packet, endat_transport_t *reque
     *request = (endat_transport_t){0};
 
     uint32_t command = (uint32_t)packet->cmd.command;
-    uint16_t nbits = ENDAT_COMMAND_BITS;
+    uint16_t tx_bits, rx_bits;
+    endat_status_e status = endat_command_lengths(packet->cmd.command, &tx_bits, &rx_bits);
+    if (status != ENDAT_OK) {
+        return status;
+    }
     uint16_t parameter = 0U;
     switch (packet->cmd.command) {
     case ENDAT_CMD_TX_POSITION:
-        request->rx_expected_nbits = ENDAT_POSITION_REPLY_BITS;
-        break;
     case ENDAT_CMD_TX_POSITION_WITH_INFO:
-        request->rx_expected_nbits = ENDAT_POSITION_22_REPLY_BITS;
         break;
     case ENDAT_CMD_TX_POSITION_SELECT_MEMORY:
     case ENDAT_CMD_TX_POSITION_RX_PARAMETERS:
@@ -153,7 +178,6 @@ endat_status_e endat_pack(const endat_packet_t *packet, endat_transport_t *reque
         }
         request->tx_supplement = (UINT32_C(1) << (supplement_bits - 1U)) | supplement;
         request->tx_supplement_nbits = supplement_bits;
-        request->rx_expected_nbits = ENDAT_POSITION_22_REPLY_BITS;
         break;
     }
     case ENDAT_CMD_RX_PARAMETERS:
@@ -168,15 +192,14 @@ endat_status_e endat_pack(const endat_packet_t *packet, endat_transport_t *reque
         command = (command << PARAMETER_PAYLOAD_BITS)
                   | ((uint32_t)packet->cmd.mrs_or_adr << ENDAT_PARAMETER_BITS)
                   | (parameter & PARAMETER_MASK);
-        nbits = ENDAT_COMMAND_BITS + PARAMETER_PAYLOAD_BITS;
-        request->rx_expected_nbits = ENDAT_PARAMETER_REPLY_BITS;
         break;
     default:
         return ENDAT_ERR_UNSUPPORTED_CMD;
     }
 
     request->tx_command = command;
-    request->tx_command_nbits = nbits;
+    request->tx_command_nbits = tx_bits;
+    request->rx_expected_nbits = rx_bits;
     request->command = packet->cmd.command;
     request->intended_request = packet->cmd;
     return ENDAT_OK;
@@ -250,42 +273,27 @@ endat_status_e endat_unpack(endat_packet_t *packet, const endat_transport_t *res
     packet->parameter_present = false;
     packet->add_info1_present = false;
     packet->add_info2_present = false;
-    if (response->transfer_attempted && !response->transaction_complete) {
+    if (response->rx.transfer_attempted && !response->rx.transaction_complete) {
         return ENDAT_ERR_INCOMPLETE_CMD;
     }
 
     bool version22 = endat_is_position_22(packet->cmd.command);
-    uint16_t payload_bits;
-    switch (packet->cmd.command) {
-    case ENDAT_CMD_TX_POSITION:
-        payload_bits = POSITION_PAYLOAD_BITS;
-        break;
-    case ENDAT_CMD_TX_POSITION_WITH_INFO:
-    case ENDAT_CMD_TX_POSITION_SELECT_MEMORY:
-    case ENDAT_CMD_TX_POSITION_RX_PARAMETERS:
-    case ENDAT_CMD_TX_POSITION_TX_PARAMETERS:
-        payload_bits = POSITION_PAYLOAD_BITS + 1U;
-        break;
-    case ENDAT_CMD_SELECT_MEMORY:
-    case ENDAT_CMD_RX_PARAMETERS:
-    case ENDAT_CMD_TX_PARAMETERS:
-        payload_bits = PARAMETER_PAYLOAD_BITS;
-        break;
-    default:
-        return ENDAT_ERR_UNSUPPORTED_CMD;
-    }
+    uint16_t tx_bits, rx_bits;
+    endat_status_e layout = endat_command_lengths(packet->cmd.command, &tx_bits, &rx_bits);
+    if (layout != ENDAT_OK) return layout;
     if (response->command != packet->cmd.command) {
         return ENDAT_ERR_INVALID_ARGUMENT;
     }
-    if (response->rx_response_nbits != START_BITS + payload_bits + ENDAT_CRC_BITS) {
+    if (response->rx.response_nbits != rx_bits) {
         return ENDAT_ERR_INVALID_LENGTH;
     }
 
-    uint64_t frame = response->rx_response;
-    if (((frame >> (response->rx_response_nbits - 1U)) & 1U) == 0U) {
+    uint64_t frame = response->rx.response;
+    if (((frame >> (response->rx.response_nbits - 1U)) & 1U) == 0U) {
         return ENDAT_ERR_INVALID_START_BIT;
     }
     /* The start bit marks framing. The CRC protects only the reply payload. */
+    uint16_t payload_bits = (uint16_t)(rx_bits - START_BITS - ENDAT_CRC_BITS);
     uint16_t crc = (uint16_t)(frame & CRC_MASK);
     uint64_t payload = (frame >> ENDAT_CRC_BITS) & ((UINT64_C(1) << payload_bits) - 1U);
     uint16_t calculated_crc;
@@ -297,16 +305,16 @@ endat_status_e endat_unpack(endat_packet_t *packet, const endat_transport_t *res
     }
 
     if (version22) {
-        if (response->add_info1_expected != response->add_info1_present ||
-            response->add_info2_expected != response->add_info2_present ||
-            (!response->add_info1_present && response->rx_add_info1_nbits != 0U) ||
-            (!response->add_info2_present && response->rx_add_info2_nbits != 0U)) {
+        if (response->rx.add_info1_expected != response->rx.add_info1_present ||
+            response->rx.add_info2_expected != response->rx.add_info2_present ||
+            (!response->rx.add_info1_present && response->rx.add_info1_nbits != 0U) ||
+            (!response->rx.add_info2_present && response->rx.add_info2_nbits != 0U)) {
             return ENDAT_ERR_AI_LENGTH;
         }
         endat_add_info_t ai1 = {0}, ai2 = {0};
         endat_status_e status;
-        if (response->add_info2_present) {
-            status = parse_ai(response->rx_add_info2, response->rx_add_info2_nbits,
+        if (response->rx.add_info2_present) {
+            status = parse_ai(response->rx.add_info2, response->rx.add_info2_nbits,
                               &ai2, ENDAT_ERR_AI2_CRC_MISMATCH);
             if (status != ENDAT_OK) {
                 return status;
@@ -315,8 +323,8 @@ endat_status_e endat_unpack(endat_packet_t *packet, const endat_transport_t *res
                 return ENDAT_ERR_PHASE;
             }
         }
-        if (response->add_info1_present) {
-            status = parse_ai(response->rx_add_info1, response->rx_add_info1_nbits,
+        if (response->rx.add_info1_present) {
+            status = parse_ai(response->rx.add_info1, response->rx.add_info1_nbits,
                               &ai1, ENDAT_ERR_AI1_CRC_MISMATCH);
             if (status != ENDAT_OK) {
                 return status;
@@ -327,8 +335,8 @@ endat_status_e endat_unpack(endat_packet_t *packet, const endat_transport_t *res
         }
         packet->add_info1 = ai1;
         packet->add_info2 = ai2;
-        packet->add_info1_present = response->add_info1_present;
-        packet->add_info2_present = response->add_info2_present;
+        packet->add_info1_present = response->rx.add_info1_present;
+        packet->add_info2_present = response->rx.add_info2_present;
     }
     if (version22 || packet->cmd.command == ENDAT_CMD_TX_POSITION) {
         parse_position(packet, payload, crc, version22);

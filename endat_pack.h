@@ -105,7 +105,8 @@ typedef enum {
     ENDAT_ERR_PHASE,
     ENDAT_ERR_BUSY,
     ENDAT_ERR_ACK_PENDING,
-    ENDAT_ERR_ACK_MISSING
+    ENDAT_ERR_ACK_MISSING,
+    ENDAT_ERR_START_TIMEOUT
 } endat_status_e;
 
 typedef enum {

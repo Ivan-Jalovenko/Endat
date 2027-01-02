@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "endat_parameter.h"
 #include "simulation.h"
 
 #include <errno.h>
@@ -181,6 +182,7 @@ const char *endat_status_string(endat_status_e status)
     STATUS(ENDAT_ERR_BUSY);
     STATUS(ENDAT_ERR_ACK_PENDING);
     STATUS(ENDAT_ERR_ACK_MISSING);
+    STATUS(ENDAT_ERR_START_TIMEOUT);
     default: return "Unknown EnDat status";
     }
 #undef STATUS
@@ -205,7 +207,7 @@ static void print_config(void)
 
 static void print_pending(void)
 {
-    endat_pending_parameter_t pending = endat_sim_parameter_result();
+    endat_pending_parameter_t pending = endat_parameter_result();
     if (pending.command == 0) {
         puts("Pending operation: NONE");
         return;
@@ -251,29 +253,18 @@ static void print_wire_field(const char *name, uint64_t field, unsigned int widt
     }
 }
 
-static void print_exchange_bits(const endat_transport_t *transport, unsigned int clocks)
+static void print_exchange_bits(const endat_transport_t *transport)
 {
-    unsigned int tx_width = transport->tx_command_nbits;
-    unsigned int sent = clocks < tx_width ? clocks : tx_width;
-    print_wire_field("Master -> encoder command", transport->tx_command >> (tx_width - sent), sent);
-    print_wire_field("Encoder -> master reply", transport->rx_response, transport->rx_response_nbits);
-    print_wire_field("Encoder -> master AI2", transport->rx_add_info2, transport->rx_add_info2_nbits);
-    print_wire_field("Encoder -> master AI1", transport->rx_add_info1, transport->rx_add_info1_nbits);
-
-    /* A supplement can start only after all of the planned reply bits arrived. */
-    if (transport->rx_response_nbits != transport->rx_expected_nbits ||
-        transport->add_info1_expected != transport->add_info1_present ||
-        transport->add_info2_expected != transport->add_info2_present) {
-        return;
-    }
-    unsigned int before_supplement = sent + transport->rx_response_nbits +
-                                     transport->rx_add_info2_nbits + transport->rx_add_info1_nbits;
-    unsigned int width = transport->tx_supplement_nbits;
-    unsigned int sent_supplement = clocks > before_supplement ? clocks - before_supplement : 0U;
-    if (sent_supplement != 0U && sent_supplement <= width) {
-        print_wire_field("Master -> encoder supplement",
-                         transport->tx_supplement >> (width - sent_supplement), sent_supplement);
-    }
+    const endat_rx_t *rx = &transport->rx;
+    unsigned int sent = rx->command_bits_sent;
+    print_wire_field("Master -> encoder command",
+                     transport->tx_command >> (transport->tx_command_nbits - sent), sent);
+    print_wire_field("Encoder -> master reply", rx->response, rx->response_nbits);
+    print_wire_field("Encoder -> master AI2", rx->add_info2, rx->add_info2_nbits);
+    print_wire_field("Encoder -> master AI1", rx->add_info1, rx->add_info1_nbits);
+    sent = rx->supplement_bits_sent;
+    print_wire_field("Master -> encoder supplement",
+                     transport->tx_supplement >> (transport->tx_supplement_nbits - sent), sent);
 }
 
 static endat_status_e transact(cli_state_t *state, const char *name,
@@ -285,21 +276,28 @@ static endat_status_e transact(cli_state_t *state, const char *name,
     state->last_command = name;
     state->last_clocks = 0U;
     if (status == ENDAT_OK) {
-        status = endat_transfer(&transport);
+        status = endat_parameter_transfer(&transport);
         state->last_clocks = endat_sim_clock_count();
-        unsigned int recovery = endat_sim_recovery_clock_count();
-        state->total_clocks += state->last_clocks + recovery;
+        state->total_clocks += state->last_clocks;
+        if (status == ENDAT_OK) status = endat_unpack(&packet, &transport);
         if (print) {
             printf("Command: %s (0x%02X)\nTX field: 0x%02" PRIX32 ", TX bits: %u, RX bits: %u\n",
                    name, (unsigned int)frame.command, transport.tx_command,
-                   (unsigned int)transport.tx_command_nbits, (unsigned int)transport.rx_response_nbits);
-            printf("AI2 bits: %u, AI1 bits: %u\nLogical clocks: %u\n",
-                   (unsigned int)transport.rx_add_info2_nbits, (unsigned int)transport.rx_add_info1_nbits,
-                   state->last_clocks);
-            print_exchange_bits(&transport, state->last_clocks);
-            if (recovery != 0U) printf("BUSY recovery clocks: %u\n", recovery);
+                   (unsigned int)transport.tx_command_nbits, (unsigned int)transport.rx.response_nbits);
+            const endat_rx_t *rx = &transport.rx;
+            printf("Command bits: %u\nInitial clocks: %u\nTurnaround clocks: %u\n"
+                   "Start waiting clocks: %u\nResponse bits: %u\n"
+                   "Additional information 1 bits: %u\nAdditional information 2 bits: %u\n"
+                   "Supplement bits: %u\n",
+                   rx->command_bits_sent, rx->initial_clocks, rx->turnaround_clocks,
+                   rx->start_wait_clocks, (unsigned int)rx->response_nbits,
+                   (unsigned int)rx->add_info1_nbits, (unsigned int)rx->add_info2_nbits,
+                   rx->supplement_bits_sent);
+            if (rx->other_clocks != 0U) printf("Rejected receive clocks: %u\n", rx->other_clocks);
+            printf("Total logical clocks: %u\nTransaction status: %s\n",
+                   state->last_clocks, endat_status_string(status));
+            print_exchange_bits(&transport);
         }
-        if (status == ENDAT_OK) status = endat_unpack(&packet, &transport);
     }
     state->last_status = status;
     if (!print || status != ENDAT_OK) {
@@ -339,7 +337,7 @@ static endat_status_e poll_position(cli_state_t *state)
 
 static endat_status_e parameter_operation(cli_state_t *state, endat_cli_command_t command)
 {
-    if (endat_sim_parameter_result().status == ENDAT_ERR_ACK_PENDING) {
+    if (endat_parameter_result().status == ENDAT_ERR_ACK_PENDING) {
         print_pending();
         return ENDAT_ERR_ACK_PENDING;
     }
@@ -359,7 +357,7 @@ static endat_status_e parameter_operation(cli_state_t *state, endat_cli_command_
         status = transact(state, command.name, command.frame, true);
         if (status == ENDAT_OK) {
             puts("Parameter operation initiated.");
-            endat_pending_parameter_t result = endat_sim_parameter_result();
+            endat_pending_parameter_t result = endat_parameter_result();
             /* The transport owns the acknowledgement budget and validates each byte. */
             while (result.status == ENDAT_ERR_ACK_PENDING && status == ENDAT_OK) {
                 if (result.lsb_received && endat_sim_ai_config().add_info1_mrs != ENDAT_MRS_AI1_ACK_MEM_CONTENT_MSB) {
@@ -367,7 +365,7 @@ static endat_status_e parameter_operation(cli_state_t *state, endat_cli_command_
                 } else {
                     status = poll_position(state);
                 }
-                result = endat_sim_parameter_result();
+                result = endat_parameter_result();
             }
             if (status == ENDAT_OK) status = result.status;
             print_pending();
@@ -437,7 +435,7 @@ void endat_cli_run(const volatile sig_atomic_t *stop)
             printf("Last BUSY observation: %s%s\nPending operation: %s\nTrace: %s\nManual stepping: %s\n",
                    !sim.busy_observed ? "UNOBSERVED" : sim.busy ? "HIGH" : "LOW",
                    sim.busy_observed && !sim.busy_current ? " (stale)" : "",
-                   endat_sim_parameter_result().status == ENDAT_ERR_ACK_PENDING ? "YES" : "NONE",
+                   endat_parameter_result().status == ENDAT_ERR_ACK_PENDING ? "YES" : "NONE",
                    sim.trace ? "ON" : "OFF", sim.manual_step ? "ON" : "OFF");
             if (state.last_command != NULL) {
                 printf("Last transaction: %s\nLast clock count: %u\nLast status: %s\n",
@@ -467,7 +465,12 @@ void endat_cli_run(const volatile sig_atomic_t *stop)
             endat_status_e status = endat_is_parameter_22(command.frame.command) ?
                 parameter_operation(&state, command) : transact(&state, command.name, command.frame, true);
             printf("Status: %s\n", endat_status_string(status));
-            if (status == ENDAT_ERR_BUSY) puts("Encoder memory is busy. Poll position22 before retrying.");
+            if (status == ENDAT_ERR_BUSY) {
+                endat_ai_config_t ai = endat_sim_ai_config();
+                if (!ai.add_info1_enabled && !ai.add_info2_enabled)
+                    puts("Enable a status channel with select22 0x40.");
+                puts("Poll position22 until BUSY is clear before retrying.");
+            }
             if (endat_sim_state().needs_restart) puts("Synchronization lost. Exit and relaunch to restart the session.");
             break;
         }

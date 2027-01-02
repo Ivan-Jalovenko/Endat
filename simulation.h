@@ -7,9 +7,11 @@
 #include <sys/types.h>
 
 typedef struct {
-    /* Master writes in TX direction. Encoder writes DATA and reply_valid in RX. */
-    bool data;
+    bool master_data;
     bool master_transmitting;
+    bool master_bit_valid;
+    bool encoder_data;
+    bool encoder_transmitting;
     bool reply_valid;
     bool phase_error; /* Encoder could not perform the requested line operation. */
     bool command_ready; /* Encoder is at a proven boundary between requests. */
@@ -31,7 +33,8 @@ typedef enum {
     ENDAT_SIM_ACK_WRONG_ADDRESS,
     ENDAT_SIM_ACK_WRONG_VALUE,
     ENDAT_SIM_ACK_OMIT,
-    ENDAT_SIM_POSITION_BAD_CRC
+    ENDAT_SIM_POSITION_BAD_CRC,
+    ENDAT_SIM_RESPONSE_TRUNCATED
 } endat_sim_fault_e;
 
 typedef struct {
@@ -41,21 +44,10 @@ typedef struct {
     endat_sim_position_e position;
     unsigned int initial_busy_replies; /* Optional BUSY fixtures once AI is enabled. */
     endat_sim_fault_e fault;
+    uint16_t response_delay_clocks;
+    bool suppress_start;
     unsigned int interrupt_at_clock; /* Test-only failure before this transaction clock. */
 } endat_sim_options_t;
-
-/* Snapshot of the most recently accepted EnDat 2.2 parameter operation. */
-typedef struct {
-    endat_status_e status; /* Pending, confirmed (OK), or the terminal error. */
-    endat_cmd_e command;
-    uint16_t range;
-    uint16_t address;
-    uint16_t expected_value; /* Relevant to writes only. */
-    uint16_t received_value; /* Reassembled from validated acknowledgement bytes. */
-    bool lsb_received;
-    bool msb_received;
-    unsigned int replies_left; /* Bounded budget of subsequent EnDat 2.2 replies. */
-} endat_pending_parameter_t;
 
 typedef struct {
     bool active;
@@ -72,9 +64,7 @@ typedef struct {
 pid_t endat_sim_start(endat_sim_options_t options);
 int endat_sim_stop(void);
 unsigned int endat_sim_clock_count(void);
-unsigned int endat_sim_recovery_clock_count(void);
 endat_ai_config_t endat_sim_ai_config(void);
-endat_pending_parameter_t endat_sim_parameter_result(void);
 endat_sim_state_t endat_sim_state(void);
 void endat_sim_set_trace(bool enabled);
 void endat_sim_set_step(bool enabled);

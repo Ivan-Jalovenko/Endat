@@ -6,10 +6,16 @@
 #define PARAMETER_PAYLOAD_BITS (ENDAT_ADDRESS_BITS + ENDAT_PARAMETER_BITS)
 
 typedef enum {
+    RX_OPENING,
     RX_COMMAND,
+    TURN_TO_ENCODER,
+    WAIT_START,
     TX_MAIN,
+    TX_TRUNCATED,
+    TX_SILENT,
     TX_AI2,
     TX_AI1,
+    TURN_TO_MASTER,
     RX_SUPPLEMENT
 } encoder_phase_e;
 
@@ -26,6 +32,10 @@ typedef struct {
     bool defer_selection_on_busy;
     unsigned int busy_replies;
     endat_sim_fault_e fault;
+    uint16_t response_delay_clocks;
+    uint16_t delay_left;
+    bool suppress_start;
+    bool second_handoff_clock;
     encoder_phase_e phase;
     endat_cmd_e command;
     uint32_t request;
@@ -203,7 +213,8 @@ static void prepare_response(encoder_t *encoder)
         encoder->fault = ENDAT_SIM_NO_FAULT;
     }
     encoder->response_bits_left = (uint16_t)(1U + payload_bits + ENDAT_CRC_BITS);
-    encoder->phase = TX_MAIN;
+    encoder->delay_left = encoder->response_delay_clocks;
+    encoder->phase = WAIT_START;
 }
 
 static bool receive_supplement(encoder_t *encoder, bool bit)
@@ -219,7 +230,7 @@ static bool receive_supplement(encoder_t *encoder, bool bit)
     uint32_t request = encoder->request;
     encoder->request = 0U;
     encoder->received_bits = 0U;
-    encoder->phase = RX_COMMAND;
+    encoder->phase = RX_OPENING;
 
     bool write = encoder->command == ENDAT_CMD_TX_POSITION_RX_PARAMETERS;
     unsigned int address_shift = write ? ENDAT_PARAMETER_BITS : 0U;
@@ -270,7 +281,7 @@ static void advance_response(encoder_t *encoder)
                             (encoder->command == ENDAT_CMD_TX_POSITION_SELECT_MEMORY &&
                              encoder->defer_selection_on_busy));
         encoder->phase = busy_memory || endat_supplement_nbits(encoder->command) == 0U ?
-                         RX_COMMAND : RX_SUPPLEMENT;
+                         RX_OPENING : TURN_TO_MASTER;
     }
 }
 
@@ -278,31 +289,87 @@ static void process_line(encoder_t *encoder, endat_shared_t *shared)
 {
     shared->phase_error = false;
     shared->reply_valid = false;
-    if (shared->master_transmitting) {
-        if (encoder->phase == RX_COMMAND) {
-            receive_bit(encoder, shared->data);
-        } else if (encoder->phase == RX_SUPPLEMENT) {
-            shared->phase_error = !receive_supplement(encoder, shared->data);
-        } else {
+    shared->encoder_transmitting = false;
+
+    switch (encoder->phase) {
+    case RX_OPENING:
+    case TURN_TO_MASTER:
+        /* Release first, then allow one clock for the master to enable. */
+        shared->phase_error = shared->master_transmitting != encoder->second_handoff_clock ||
+                              shared->master_bit_valid;
+        if (encoder->second_handoff_clock) {
+            encoder->phase = encoder->phase == RX_OPENING ? RX_COMMAND : RX_SUPPLEMENT;
+        }
+        encoder->second_handoff_clock = !encoder->second_handoff_clock;
+        return;
+
+    case RX_COMMAND:
+        if (!shared->master_transmitting || !shared->master_bit_valid) {
             shared->phase_error = true;
+            return;
+        }
+        receive_bit(encoder, shared->master_data);
+        if (encoder->received_bits == ENDAT_COMMAND_BITS && encoder->expected_request_bits == 0U) {
+            shared->phase_error = true;
+        } else if (encoder->received_bits == encoder->expected_request_bits) {
+            encoder->phase = TURN_TO_ENCODER;
         }
         return;
-    }
 
-    if (encoder->phase == RX_COMMAND && encoder->received_bits != 0U) {
-        encoder->defer_selection_on_busy = shared->defer_selection_on_busy;
-        prepare_response(encoder);
-    }
-    if (encoder->response_bits_left == 0U) {
-        shared->data = false;
-        shared->phase_error = encoder->phase == RX_SUPPLEMENT;
+    case TURN_TO_ENCODER:
+        /* Master release occupies one full clock before encoder enable. */
+        shared->phase_error = shared->master_transmitting;
+        if (encoder->second_handoff_clock) {
+            shared->encoder_transmitting = true;
+            shared->encoder_data = false;
+            encoder->defer_selection_on_busy = shared->defer_selection_on_busy;
+            prepare_response(encoder);
+        }
+        encoder->second_handoff_clock = !encoder->second_handoff_clock;
         return;
+
+    case RX_SUPPLEMENT:
+        shared->phase_error = !shared->master_transmitting || !shared->master_bit_valid ||
+                              !receive_supplement(encoder, shared->master_data);
+        return;
+
+    case WAIT_START:
+        shared->encoder_transmitting = true;
+        shared->encoder_data = false;
+        if (encoder->suppress_start) return;
+        if (encoder->delay_left != 0U) {
+            --encoder->delay_left;
+            return;
+        }
+        encoder->phase = TX_MAIN;
+        break;
+
+    case TX_TRUNCATED:
+        shared->encoder_transmitting = true;
+        shared->reply_valid = true;
+        shared->encoder_data = ((encoder->response >> (encoder->response_bits_left - 1U)) & 1U) != 0U;
+        encoder->phase = TX_SILENT;
+        return;
+
+    case TX_SILENT:
+        return;
+
+    case TX_MAIN:
+    case TX_AI2:
+    case TX_AI1:
+        break;
     }
 
+    /* The encoder owns DATA through the last sampled bit of each field. */
+    shared->encoder_transmitting = true;
     shared->reply_valid = true;
     --encoder->response_bits_left;
-    shared->data = ((encoder->response >> encoder->response_bits_left) & 1U) != 0U;
-    if (encoder->response_bits_left == 0U) {
+    shared->encoder_data = ((encoder->response >> encoder->response_bits_left) & 1U) != 0U;
+    if (encoder->phase == TX_MAIN && encoder->fault == ENDAT_SIM_RESPONSE_TRUNCATED) {
+        /* Emit the start and first payload bit, then stop driving DATA. */
+        encoder->fault = ENDAT_SIM_NO_FAULT;
+        encoder->phase = TX_TRUNCATED;
+    } else if (encoder->response_bits_left == 0U) {
         advance_response(encoder);
     }
 }
@@ -311,7 +378,8 @@ int endat_encoder_run(endat_shared_t *shared, endat_sim_options_t options)
 {
     encoder_t encoder = {
         .random_state = options.seed, .position = options.position,
-        .busy_replies = options.initial_busy_replies, .fault = options.fault
+        .busy_replies = options.initial_busy_replies, .fault = options.fault,
+        .response_delay_clocks = options.response_delay_clocks, .suppress_start = options.suppress_start
     };
     for (;;) {
         int result;
@@ -325,7 +393,7 @@ int endat_encoder_run(endat_shared_t *shared, endat_sim_options_t options)
             return 0;
         }
         process_line(&encoder, shared);
-        shared->command_ready = encoder.phase == RX_COMMAND && encoder.received_bits == 0U;
+        shared->command_ready = encoder.phase == RX_OPENING && !encoder.second_handoff_clock;
         if (sem_post(&shared->step_complete) == -1) {
             return 1;
         }

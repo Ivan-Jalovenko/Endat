@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "endat_parameter.h"
 #include "simulation.h"
 
 #ifdef NDEBUG
@@ -81,7 +82,7 @@ static void test_cli_ack_failure(endat_sim_fault_e fault, endat_status_e expecte
     assert(fclose(input) == 0);
     clearerr(stdin);
 
-    endat_pending_parameter_t pending = endat_sim_parameter_result();
+    endat_pending_parameter_t pending = endat_parameter_result();
     assert(pending.command == ENDAT_CMD_TX_POSITION_RX_PARAMETERS && pending.status == expected);
     endat_ai_config_t ai = endat_sim_ai_config();
     assert(ai.add_info1_enabled && ai.add_info1_mrs == ENDAT_MRS_AI1_DIAGNOSIS);

@@ -4,9 +4,9 @@ CFLAGS += -std=c11 -Wall -Wextra -Wpedantic -Werror -pthread
 LDLIBS += -pthread -lrt
 
 CODEC = endat_pack.c
-SIM = endat_transport.c encoder.c
+SIM = endat_transport.c endat_parameter.c endat_io_linux.c encoder.c
 HEADERS = endat_pack.h endat_transport.h
-SIM_HEADERS = $(HEADERS) simulation.h
+SIM_HEADERS = $(HEADERS) endat_io.h endat_parameter.h simulation.h
 CLI = cli.c
 CLI_HEADERS = $(SIM_HEADERS) cli.h
 

@@ -1,674 +1,387 @@
-1. Project context
-I am developing a bachelor's thesis involving the implementation of EnDat communication on the TMS320F28379D microcontroller.
-
-The current development stage uses a deterministic Linux simulation consisting of:
-- One master process.
-- One simulated encoder process.
-- POSIX shared memory.
-- Two process-shared semaphores.
-- Individual bit transmission.
-- One logical clock period per completed synchronization cycle.
-The existing project implements EnDat 2.1 and selected EnDat 2.2 commands, including packing, unpacking, CRC calculations, additional information, parameter acknowledgements and persistent encoder memory.
-
-The existing implementation has passed its regression tests.
-
-The objective of this iteration is to transform the current demonstration application into an interactive command-line EnDat master and resolve two remaining BUSY-related edge cases.
-
-Performance optimization and configurable communication frequency are reserved for the next iteration.
-2. Inspect the existing implementation
-Review all existing project files before making changes.
-Makefile
-main.c
-simulation.h
-encoder.c
-endat_pack.c
-endat_pack.h
-endat_transport.c
-endat_transport.h
-tests/test_endat.c
-tests/test_transport.c
-
-Execute the existing regression suite before implementation.
-make clean
-make
-make test
-
-Preserve existing functionality and regression coverage.
-3. Interactive application requirements
-Currently, main.c executes a predefined sequence of commands and terminates.
-
-Replace this behavior with an interactive command interpreter.
-
-After launching:
-./endat_sim
-
-The application should:
-1. Initialize shared memory.
-2. Initialize semaphores.
-3. Create the encoder process.
-4. Initialize the master configuration.
-5. Display the startup information.
-6. Wait for user commands.
-7. Execute commands individually.
-8. Return to the command prompt after each operation.
-9. Preserve simulation state throughout the session.
-10. Cleanly terminate both processes when requested.
-The encoder process must remain alive between commands.
-
-Do not restart the encoder after each transaction.
-4. Expected terminal interface
-Example startup output:
-==================================================
-              EnDat Master Simulator
-==================================================
-
-Protocol support : EnDat 2.1 / EnDat 2.2
-Synchronization  : POSIX semaphores
-Position bits    : 35
-Single-turn bits : 19
-Multiturn bits   : 16
-
-Encoder process  : READY
-AI1              : DISABLED
-AI2              : DISABLED
-Trace            : OFF
-Manual stepping  : OFF
-
-Type 'help' to display available commands.
-
-endat>
-
-Use standard terminal input and output.
-
-Avoid external command-line libraries unless already available in the project.
-5. Supported command syntax
-EnDat 2.1 commands
-Terminal command	Protocol command	Description
-position	0x07	Request position
-select <mrs>	0x0E	Select memory range
-write <address> <value>	0x1C	Write parameter
-read <address>	0x23	Read parameter
-EnDat 2.2 commands
-Terminal command	Protocol command	Description
-position22	0x38	Request position with configured additional information
-select22 <mrs>	0x09	Request position and select memory or additional information
-write22 <address> <value>	0x1B	Request position and write parameter
-read22 <address>	0x24	Request position and read parameter
-Application commands
-Command	Description
-help	Display available commands and syntax
-status	Display current master configuration
-mrs	Display supported MRS selections
-trace on	Enable bit-by-bit transmission logging
-trace off	Disable bit-by-bit transmission logging
-step on	Enable manual clock stepping
-step off	Disable manual clock stepping
-pending	Display pending parameter operation
-exit	Terminate simulation
-quit	Alias for exit
-Keep command syntax simple and consistent.
-6. Example execution
-Position request
-endat> position
+1. Objective
+Extend the existing EnDat simulation to implement accurate logical clock sequencing, including direction switching, turnaround periods, variable encoder response delays and start-bit detection.
+
+The final hardware target is TMS320F28379D. Linux currently provides a simulation environment through shared memory and semaphores.
+
+The existing implementation already provides:
+- Packing and unpacking.
+- Deterministic transfer planning.
+- Individual bit transmission and reception.
+- EnDat 2.1 and EnDat 2.2 commands.
+- Additional information handling.
+- CRC validation.
+- Linux-based encoder simulation.
+- Interactive master application.
+Preserve these features.
+
+Do not redesign the existing architecture.
+2. Protocol references
+Use the following documentation to verify communication sequences:
+- HEIDENHAIN — EnDat 2.2 Bidirectional Interface for Position Encoders.
+- HEIDENHAIN official EnDat FAQ.
+- TI EnDat 2.2 Library User's Guide.
+Pay particular attention to:
+- Direction switching.
+- Initial clock periods.
+- Mode command transmission.
+- Encoder calculation time.
+- Start-bit detection.
+- Parameter transmission.
+- Additional information framing.
+- Command supplement transmission.
+Verify command-specific timing diagrams before implementation. Do not assume every command uses identical turnaround sequences.
+
+If documentation is unavailable or ambiguous, explicitly identify the affected assumptions rather than inventing protocol behaviour.
+3. Introduce initial and turnaround clock periods
+Currently, the implementation transmits meaningful command bits immediately and expects the response on the first receive clock.
+
+Extend the simulation to represent the required direction-switching periods.
+
+For a standard position request, HEIDENHAIN specifies the following sequence. Frequently Asked Questions
+Clock period	Operation
+1	Encoder disables its driver
+2	Master enables its driver
+3–8	Master transmits six-bit mode command
+9	Master disables its driver
+10	Encoder enables its driver
+Following periods	Master clocks and detects the encoder response
+Implement these operations explicitly in the transport sequence.
+
+For commands containing additional master-transmitted payloads, apply direction switching according to their respective protocol diagrams.
+Important requirements
+- Do not insert artificial padding into packed command fields.
+- Do not modify CRC calculations to include turnaround periods.
+- Do not represent a released DATA line simply as a transmitted logical one or zero.
+- Direction changes must not implicitly generate additional clocks.
+- Every explicit clock operation must advance the simulated communication exactly once.
+- The master must remain responsible for generating all clocks.
+4. Preserve packing layer independence
+The packing layer must continue generating meaningful protocol fields.
+
+For example:
+tx_command = 0x07;
+tx_command_nbits = 6;
+
+The transport layer must handle the surrounding clock periods.
+
+Do not change this into a ten-bit packed command containing artificial spacer bits.
+
+The unpacking layer should receive the same meaningful response representation it currently expects.
+
+All additional framing operations belong to the transport and I/O layers.
+5. Implement explicit direction control
+Continue using the existing I/O interface:
+endat_io_set_tx_enable();
+endat_io_write_bit();
+endat_io_clock_pulse();
+endat_io_clock_and_read_bit();
+
+Adjust these functions only where necessary.
+
+The master should control only its own transmission driver.
+endat_io_set_tx_enable(true, phase);
+
+Enables master transmission.
+endat_io_set_tx_enable(false, phase);
+
+Releases the master DATA driver.
+
+The simulated encoder must independently determine when its own driver becomes enabled or disabled.
+
+The master must not directly instruct the simulated encoder to begin transmitting its response.
+
+The encoder should react to the received command and subsequent logical clock cycles.
+
+Detect simultaneous master and encoder transmission as a simulation error.
+6. Implement variable encoder response delay
+Extend the simulated encoder with a configurable response delay expressed in logical clock cycles.
+
+For example:
+uint16_t response_delay_clocks;
+
+Allow deterministic configurations such as:
+Configuration	Behaviour
+0	Respond at the earliest permitted opportunity
+1	Delay response by one additional clock
+5	Delay response by five additional clocks
+20	Delay response by twenty additional clocks
+Provide a simulation option for an encoder that never produces a start bit.
 
-Command          : TX_POSITION
-Command code     : 0x07
+The configuration should be straightforward, using existing configuration mechanisms or simple constants.
 
-TX field         : 0x07
-TX bits          : 6
-RX bits          : 42
-Logical clocks   : 48
-
-Single-turn      : 123970
-Multiturn        : 24200
-F1               : 0
-CRC              : VALID
-
-Status           : ENDAT_OK
-
-endat>
-
-Memory selection
-endat> select 0xA1
-
-Command          : SELECT_MEMORY
-Selected MRS     : 0xA1
-Logical clocks   : 60
-CRC              : VALID
-
-Status           : ENDAT_OK
-
-Parameter write and read
-endat> write 0x96 0xABCD
-
-Address          : 0x96
-Written value    : 0xABCD
-Acknowledgement  : CONFIRMED
-
-Status           : ENDAT_OK
-
-endat> read 0x96
-
-Address          : 0x96
-Received value   : 0xABCD
-Decimal value    : 43981
-CRC              : VALID
-
-Status           : ENDAT_OK
-
-EnDat 2.2 additional information
-endat> select22 0x41
-
-Additional information 1: DIAGNOSIS
-Additional information 2: DISABLED
-
-Status: ENDAT_OK
-
-endat> select22 0x52
-
-Additional information 1: DIAGNOSIS
-Additional information 2: ACCELERATION
-
-Status: ENDAT_OK
-
-endat> position22
-
-Command          : TX_POSITION_WITH_INFO
-Command code     : 0x38
-
-TX bits          : 6
-Position bits    : 43
-AI2 bits         : 30
-AI1 bits         : 30
-Logical clocks   : 109
-
-Single-turn      : 264368
-Multiturn        : 46195
-
-F1 error         : 0
-F2 error         : 0
-Position CRC     : VALID
-
-Additional information 2
-  MRS            : 0x52
-  Type           : ACCELERATION
-  WRN            : 0
-  RM             : 1
-  BUSY           : 0
-  Data           : 0x0078
-  CRC            : VALID
+Do not build an elaborate configuration framework.
 
-Additional information 1
-  MRS            : 0x41
-  Type           : DIAGNOSIS
-  WRN            : 0
-  RM             : 1
-  BUSY           : 0
-  Data           : 0x125A
-  CRC            : VALID
+The simulated encoder must continue responding to logical clock operations during its calculation delay.
 
-Status           : ENDAT_OK
+The master must not have direct access to the configured response delay.
+7. Implement start-bit detection
+Introduce a simple transport function conceptually equivalent to:
+static endat_status_e wait_for_start_bit(
+    uint16_t max_clocks);
 
-These are illustrative outputs. Display actual values returned by the simulation.
-7. Persistent simulation state
-The following information must persist between interactive commands:
-- Selected parameter memory range.
-- Written parameter values.
-- Additional information 1 configuration.
-- Additional information 2 configuration.
-- Encoder random generator state.
-- Pending parameter operations.
-- Last observed BUSY condition.
-- Trace configuration.
-- Manual stepping configuration.
-Reuse existing state management functions where possible.
+This function should:
+1. Generate a logical clock cycle.
+2. Sample the DATA line.
+3. Check for the valid encoder start condition.
+4. Continue clocking until the start bit is detected.
+5. Return a timeout if the maximum permitted number of polling cycles is exhausted.
+Verify the correct DATA levels, sampling sequence and earliest valid detection point against the protocol documentation.
 
-Avoid duplicating protocol state inside the command interpreter.
+The master must continue generating clocks while waiting for the encoder's start bit. This behaviour is explicitly required by HEIDENHAIN. Frequently Asked Questions
 
-For example, use the existing:
-endat_sim_ai_config();
-endat_sim_parameter_result();
-endat_sim_clock_count();
+Introduce a configurable simulation limit, for example:
+#define ENDAT_MAX_START_CLOCKS 100U
 
-Introduce simple accessor functions for additional state if necessary.
-8. Command parser
-Implement a straightforward parser using standard C functions.
+This is a configurable simulation limit, not a universal EnDat specification value.
 
-Recommended functions:
-fgets();
-strtok_r();
-strtoul();
-strcmp();
+Return a dedicated error when the encoder does not respond:
+ENDAT_ERR_START_TIMEOUT
 
-Support hexadecimal and decimal numerical arguments.
+Do not use:
+- sleep()
+- usleep()
+- nanosleep()
+- Wall-clock delays.
+- CPU-dependent delay loops.
+8. Preserve the detected start bit
+The existing unpacking implementation expects the complete meaningful response, including its start bit.
 
-Examples:
-select 0xA1
-select 161
+When start-bit polling succeeds:
+- Store the detected start bit in the response field.
+- Set the captured bit counter appropriately.
+- Receive only the remaining response bits.
+For example, assuming the current receive_bits() implementation continues until the captured count reaches the specified total width:
+rx->response = detected_start_bit;
+rx->response_nbits = 1U;
 
-write 0x96 0xABCD
-write 150 43981
+status = receive_bits(
+    &rx->response,
+    &rx->response_nbits,
+    plan.rx_bits,
+    phase
+);
 
-Both representations must produce equivalent protocol requests.
+Do not subtract one from plan.rx_bits if the reception function already accounts for the previously captured bit through its counter.
 
-Treat decimal input as base 10, including values containing leading zeros.
-Input validation
-Argument	Valid range
-MRS	0–255
-Address	0–255
-Parameter	0–65535
-Reject:
-- Negative values.
-- Numerical overflow.
-- Invalid hexadecimal input.
-- Trailing non-numeric characters.
-- Missing arguments.
-- Excess arguments.
-- Unsupported commands.
-- Excessively long input lines.
-Reject unsupported MRS selections according to existing protocol validation.
+Avoid off-by-one errors and duplicated start bits.
+9. Preserve deterministic transfer planning
+Keep the existing transfer planning structure:
+typedef struct {
+    uint16_t tx_bits;
+    uint16_t rx_bits;
+    uint16_t supplement_bits;
 
-Ignore empty input lines.
+    bool ai1_expected;
+    bool ai2_expected;
+} endat_transfer_plan_t;
 
-Invalid commands should return an understandable error and leave the simulation operational.
+Continue using it to represent meaningful protocol fields.
 
-Example:
-endat> write 0x100 0xABCD
+Keep variable waiting clocks and direction-switching periods separate from meaningful field lengths.
 
-Error: Address must be between 0x00 and 0xFF.
+The transfer plan must remain independent of:
+- Linux synchronization.
+- Encoder simulation internals.
+- Configured response delays.
+- Real-time execution speed.
+10. Expected transport sequence
+The resulting implementation should conceptually resemble:
+endat_status_e endat_transfer(endat_transport_t *transport)
+{
+    validate_request();
 
-Usage: write <address> <value>
+    determine_transfer_plan();
 
-endat>
+    begin_exchange();
 
-Validate arguments before converting them to smaller integer types.
-9. Execution architecture
-Preserve the existing communication sequence.
-endat_pack();
-endat_transfer();
-endat_unpack();
+    initial_clock_sequence();
 
-The command interpreter prepares an endat_packet_t and delegates protocol execution to the existing functions.
+    transmit_bits(command, plan.tx_bits);
 
-Conceptually:
-while (running) {
+    release_data_line();
 
-    read_command();
+    turnaround_clock_sequence();
 
-    parse_command();
+    wait_for_start_bit();
 
-    validate_arguments();
+    receive_remaining_response();
 
-    execute_command();
+    if (plan.ai2_expected)
+        receive_ai(...);
 
-    print_result();
+    if (plan.ai1_expected)
+        receive_ai(...);
+
+    validate_reply();
+
+    if (plan.supplement_bits != 0U) {
+        prepare_supplement_transmission();
+        transmit_bits(supplement, plan.supplement_bits);
+    }
+
+    finish_exchange();
+
+    update_configuration();
+
+    return ENDAT_OK;
 }
 
-The application should support repeated commands without recreating shared memory or restarting the encoder.
+This pseudocode illustrates the desired readability.
 
-A failed command should return to the prompt whenever the communication session remains synchronized.
+Adapt individual sequences to the actual command-specific protocol requirements.
 
-If the session enters an unrecoverable state, report that explicitly and allow a controlled session restart or clean exit.
+Preserve existing error handling, BUSY handling and configuration updates.
 
-Avoid silently restarting the encoder because doing so would lose simulated memory and configuration.
-10. EnDat 2.2 parameter operations
-Preserve the existing pending parameter operation mechanism.
+Avoid introducing unnecessary state machines or excessive wrapper functions.
+11. Linux simulation requirements
+Preserve the existing master and encoder process architecture.
 
-The commands:
-write22 <address> <value>
-read22 <address>
+Continue using:
+- Shared memory.
+- Existing semaphores.
+- Master-generated logical clock cycles.
+Each logical clock operation must advance both participants consistently.
 
-Should provide an understandable user-level operation.
+The synchronization mechanism must support:
+- Clocks without meaningful transmitted bits.
+- Master transmission.
+- Encoder transmission.
+- Direction turnaround.
+- Encoder calculation delay.
+- Missing encoder response.
+The simulation must not deadlock when the encoder fails to produce a start bit.
 
-The application should manage the required parameter acknowledgement sequence automatically, including selecting appropriate AI1 acknowledgement information and collecting the necessary bytes.
+Preserve bounded operating-system synchronization timeouts separately from protocol-level start-bit timeouts.
 
-Use the existing simulated acknowledgement model.
-
-Requirements:
-- Preserve the original AI configuration before starting the operation.
-- Configure required acknowledgement selections.
-- Execute the requested parameter operation.
-- Collect and verify the corresponding acknowledgement bytes.
-- Respect BUSY conditions.
-- Use bounded acknowledgement polling.
-- Validate the acknowledged address and value where applicable.
-- Restore the previous AI configuration after successful completion.
-- Restore configuration after recoverable failures where safe.
-- Report uncertain configuration or operation completion explicitly.
-- Avoid automatically repeating parameter writes.
-When a parameter operation cannot complete immediately, provide its actual state to the user.
-
-Example:
-endat> write22 0x96 0x4321
-
-Parameter write initiated.
-
-Address          : 0x96
-Requested value  : 0x4321
-
-LSB received     : 0x21
-MSB received     : 0x43
-
-Acknowledgement  : CONFIRMED
-Operation status : ENDAT_OK
-
-The user should also be able to inspect the pending operation using:
-endat> pending
-
-Distinguish individual protocol transaction clocks from the total logical clocks consumed by a complete parameter operation involving multiple transactions.
-11. Status command
-Implement:
-endat> status
-
-Example output:
-==================================================
-                 Simulation status
-==================================================
-
-Encoder session       : ACTIVE
-Synchronization       : SEMAPHORE
-
-Selected memory range : 0xA1
-
-AI1 enabled           : YES
-AI1 MRS               : 0x41
-AI1 type              : DIAGNOSIS
-
-AI2 enabled           : YES
-AI2 MRS               : 0x52
-AI2 type              : ACCELERATION
-
-Last BUSY observation : LOW
-Pending operation     : NONE
-
-Trace                 : OFF
-Manual stepping       : OFF
-
-Last transaction      : TX_POSITION_WITH_INFO
-Last clock count      : 109
-Last status           : ENDAT_OK
-
-Report actual runtime state.
-
-Distinguish unobserved, stale and current BUSY information where relevant.
-12. MRS command
-Implement:
-endat> mrs
-
-Display supported additional information selections using the existing MRS enumerations.
-
-At minimum:
-MRS	Description
-0x40	AI1 NOP
-0x41	AI1 diagnosis
-0x45	AI1 memory acknowledgement LSB
-0x46	AI1 memory acknowledgement MSB
-0x47	AI1 MRS acknowledgement
-0x4C	AI1 temperature
-0x4F	Disable AI1
-0x50	AI2 NOP
-0x51	AI2 commutation
-0x52	AI2 acceleration
-0x5F	Disable AI2
-Clearly distinguish simulated supported selections from reserved or unsupported selections.
-13. Trace and manual stepping
-Preserve the existing bit-by-bit logging implementation.
-
-Allow changing logging and stepping behavior while the simulation is running.
-endat> trace on
-endat> position
-
-Example output:
-CLOCK    TRANSMITTER    PHASE       DATA
-----------------------------------------
-1        MASTER         COMMAND      0
-2        MASTER         COMMAND      0
-3        MASTER         COMMAND      0
-4        MASTER         COMMAND      1
-5        MASTER         COMMAND      1
-6        MASTER         COMMAND      1
-7        ENCODER        POSITION     1
-...
-
-Support:
-endat> trace off
-endat> step on
-endat> step off
-
-When stepping is enabled, one Enter press should authorize exactly one logical communication clock.
-
-Ensure command-line input and manual stepping consume their respective input correctly.
-
-The command interpreter and transport must handle EOF cleanly.
-14. Fix BUSY issue 1 — Memory-range selection during BUSY
-The existing transportation implementation checks the previously observed BUSY condition before transmitting parameter commands or selecting a memory range.
-
-However, if BUSY becomes asserted during an EnDat 2.2 memory-range selection response, the master currently proceeds with the MRS supplement.
-
-The following sequence previously reproduced the problem:
-1. Start a simulation with one initial BUSY response.
-2. Enable AI1 using MRS 0x40.
-3. Request an ordinary memory-range selection using MRS 0xA1.
-4. Receive BUSY during the position response.
-5. Observe that the memory-range supplement is transmitted.
-Review whether the ordinary memory selection should be deferred under the documented protocol and the existing simulation model.
-
-Implement a consistent BUSY policy for memory operations.
-
-Requirements:
-- Respect BUSY for applicable parameter memory operations.
-- Distinguish ordinary memory selection from AI configuration.
-- Preserve the ability to configure additional information required for observing BUSY.
-- Maintain synchronization between the master and simulated encoder.
-- Avoid leaving the encoder waiting indefinitely for a missing supplement.
-- Preserve the previously selected memory range when an operation is rejected.
-- Allow subsequent retry after BUSY clears.
-Modify the encoder minimally if required to model the agreed BUSY behavior.
-
-Add a regression test for this exact sequence.
-15. Fix BUSY issue 2 — Permanently latched BUSY condition
-The current implementation maintains:
-static bool last_busy;
-
-The value is updated only when additional information is received.
-
-The following sequence previously reproduced an issue:
-1. Enable AI1.
-2. Receive BUSY while disabling AI1.
-3. Both AI channels become disabled.
-4. Execute subsequent position commands without additional information.
-5. Attempt a parameter operation.
-6. The master continues returning ENDAT_ERR_BUSY.
-The master has lost its ability to observe whether BUSY has cleared.
-
-Implement a deterministic recovery mechanism.
-
-Recommended approach:
-- Detect when BUSY was previously asserted and no active channel can provide an updated observation.
-- Temporarily enable a suitable supported additional information channel.
-- Poll position information to obtain an updated BUSY observation.
-- Use a bounded number of polling attempts.
-- Restore the previous AI configuration when safe.
-- Return an appropriate BUSY or timeout status if readiness cannot be established.
-Preserve synchronization throughout the recovery procedure.
-
-Do not silently treat an unavailable BUSY observation as confirmation that the encoder is ready.
-
-Add regression tests covering:
-- BUSY asserted while disabling AI1.
-- BUSY asserted while disabling AI2.
-- BUSY asserted while disabling the last active channel.
-- Successful recovery when BUSY clears.
-- Persistent BUSY conditions.
-- Parameter access after successful recovery.
-16. Error reporting and continuation
-Implement readable status strings for existing error codes.
+Linux-specific functionality must remain outside endat_transport.c.
+12. Clock monitoring and debugging
+Extend existing simulation diagnostics to optionally display a clock-by-clock communication trace.
 
 For example:
-const char *endat_status_string(endat_status_e status);
+CLK    MASTER_TX    ENCODER_TX    DATA    PHASE
+--------------------------------------------------
+001       0             0          Z      INITIAL
+002       1             0          -      TURNAROUND
+003       1             0          0      COMMAND
+004       1             0          0      COMMAND
+005       1             0          0      COMMAND
+006       1             0          1      COMMAND
+007       1             0          1      COMMAND
+008       1             0          1      COMMAND
+009       0             0          Z      TURNAROUND
+010       0             1          -      TURNAROUND
 
-Example output:
-endat> write22 0x96 0x1234
+This is an illustrative debug format. Use protocol-correct DATA values in the actual implementation.
 
-Status: ENDAT_ERR_BUSY
-Encoder memory is currently busy.
+Where appropriate:
+- Z represents a released line.
+- - represents a value that is irrelevant to meaningful data decoding.
+Provide a transaction summary containing:
+Command bits:
+Initial clocks:
+Turnaround clocks:
+Start waiting clocks:
+Response bits:
+Additional information 1 bits:
+Additional information 2 bits:
+Supplement bits:
+Total logical clocks:
+Transaction status:
 
-Handle:
-- Invalid command syntax.
-- Invalid arguments.
-- Unsupported MRS codes.
-- Pending operations.
-- BUSY conditions.
-- CRC errors.
-- Acknowledgement mismatches.
-- Communication timeouts.
-- Unexpected encoder termination.
-- Incomplete transactions.
-Ensure recoverable errors allow the interactive session to continue.
-17. Clean termination
-Support:
-exit
-quit
-Ctrl+D
-Ctrl+C
+Ensure each clock is counted exactly once.
 
-Terminate the encoder process and release Linux IPC resources.
+Keep console output outside the portable transport layer.
 
-Ensure:
-- No zombie processes.
-- No persistent shared memory objects.
-- No indefinite blocking during shutdown.
-- No unsafe cleanup operations inside asynchronous signal handlers.
-Use bounded shutdown waiting when necessary.
-18. Suggested project organization
-Preserve the current project organization and introduce a dedicated CLI module if appropriate.
-project/
-├── Makefile
-├── main.c
-├── cli.c
-├── cli.h
-├── simulation.h
-├── encoder.c
-├── endat_pack.c
-├── endat_pack.h
-├── endat_transport.c
-├── endat_transport.h
-└── tests/
-    ├── test_endat.c
-    ├── test_transport.c
-    └── test_cli.c
+Reuse existing diagnostics wherever possible. Trace output should be optional.
+13. Testing requirements
+Run existing tests before and after the implementation.
 
-Recommended responsibilities:
-File	Responsibility
-main.c	Startup, interactive loop and shutdown
-cli.c	Input parsing, command execution and output formatting
-cli.h	CLI declarations
-endat_pack.c	Existing packing and unpacking
-endat_transport.c	Existing communication and BUSY corrections
-encoder.c	Existing simulation and necessary BUSY model corrections
-simulation.h	IPC definitions and runtime configuration accessors
-Avoid placing terminal parsing logic inside protocol encoding functions.
+Add tests covering the following scenarios.
+Initial and turnaround clocks
+- Correct initial clock count.
+- Correct master driver enable sequence.
+- Correct master driver release sequence.
+- No simultaneous master and encoder transmission.
+- No meaningful command bits lost during turnaround.
+Start-bit detection
+- Immediate encoder response.
+- One-clock delay.
+- Five-clock delay.
+- Twenty-clock delay.
+- Response on the last permitted polling cycle.
+- Response after the allowed polling limit.
+- Missing start bit.
+- No duplicated start bit.
+- No lost first response data bit.
+Supported commands
+Test all eight currently supported commands:
+ENDAT_CMD_TX_POSITION
+ENDAT_CMD_SELECT_MEMORY
+ENDAT_CMD_RX_PARAMETERS
+ENDAT_CMD_TX_PARAMETERS
+ENDAT_CMD_TX_POSITION_WITH_INFO
+ENDAT_CMD_TX_POSITION_SELECT_MEMORY
+ENDAT_CMD_TX_POSITION_RX_PARAMETERS
+ENDAT_CMD_TX_POSITION_TX_PARAMETERS
 
-Keep the implementation understandable and avoid excessive abstraction.
-19. Testing requirements
-Preserve existing regression tests and add targeted tests for the new functionality.
-Command parser tests
-- All eight supported EnDat commands.
-- Decimal and hexadecimal arguments.
-- Minimum and maximum valid values.
-- Negative values.
-- Invalid hexadecimal values.
-- Excessively large numbers.
-- Missing arguments.
-- Extra arguments.
-- Empty input.
-- Unknown commands.
-- Excessively long input lines.
-Interactive integration tests
-Verify an actual command sequence through redirected standard input.
+Additional information
+- Both channels disabled.
+- AI1 enabled.
+- AI2 enabled.
+- Both channels enabled.
+- Configuration changes between transactions.
+- Correct AI2/AI1 ordering.
+- Correct supplement transmission after reception.
+Error handling
+- Missing encoder response.
+- Invalid CRC after a delayed response.
+- Incomplete response.
+- Unexpected direction conflict.
+- Successful communication following appropriate recovery.
+Clock count verification
+For every supported transaction type, compare the observed logical clock count against an independently calculated expected count based on the relevant protocol timing diagram.
 
-For example:
-./endat_sim <<EOF
-select 0xA1
-write 0x96 0xABCD
-read 0x96
-select22 0x41
-select22 0x52
-position22
-status
-exit
-EOF
+Verify that additional encoder calculation delay increases the total transaction clock count by exactly the configured number of additional waiting cycles.
 
-Verify that:
-- Written and received values match.
-- Both AI configurations persist.
-- The encoder session persists between commands.
-- Invalid commands do not terminate the application.
-- Trace can be enabled and disabled.
-- Manual stepping works.
-- Shutdown completes correctly.
-EnDat 2.2 integration tests
-- Interactive parameter read.
-- Interactive parameter write.
-- Complete LSB and MSB acknowledgement.
-- Incorrect acknowledgement.
-- Missing acknowledgement.
-- BUSY recovery.
-- Restoration of previous additional information configuration.
-- Switching between EnDat 2.1 and 2.2.
-- Repeated commands throughout one session.
-Update the Makefile to support:
-make
-make run
-make test
-make clean
+Do not weaken existing tests merely to accommodate the new framing behaviour.
+14. Explicitly excluded from this iteration
+Do not implement:
+- Configurable physical clock frequency.
+- 200 kHz–1 MHz real-time execution.
+- Separate clock processes.
+- Additional PWM processes.
+- GPIO hardware implementations.
+- SPI hardware implementations.
+- CLB functionality.
+- Propagation delay compensation.
+- Performance optimization.
+- Additional EnDat commands.
+- Major architectural refactoring.
+- Generic HAL frameworks.
+The simulation must remain independent of actual execution speed.
+15. Coding style
+This project is part of a bachelor's thesis.
 
-Ensure make test executes automatically without waiting for interactive keyboard input.
-
-Compile using existing strict compiler flags.
-
-Execute all regression tests and report actual results.
-20. Explicit scope restrictions
-The following features are reserved for future iterations:
-- Atomic synchronization.
-- Busy-waiting synchronization.
-- CPU affinity.
-- Configurable communication frequency.
-- Performance benchmarking.
-- Timing optimization.
-- CRC optimization.
-- Real-time scheduling.
-- SPI implementation.
-- GPIO implementation.
-- CLB implementation.
-- Additional physical clock periods.
-- Additional protocol command implementation.
-Preserve the existing deterministic semaphore-based execution model.
-21. Coding style
-This project is part of my bachelor's thesis, and I must understand and explain its implementation.
-
-Follow these requirements:
-- Use standard C11 and POSIX functions.
-- Preserve existing naming conventions.
-- Prefer readable loops and conditional statements.
-- Avoid unnecessary function pointers.
-- Avoid complex command-dispatch frameworks.
-- Avoid unnecessary dynamic memory allocation.
-- Keep CLI-specific functionality separate from protocol functionality.
-- Document state changes and BUSY recovery procedures.
-- Reuse existing functions and structures.
-- Avoid unrelated refactoring.
-- Explain any architectural modifications.
-22. Expected final deliverables
-After completing the implementation, provide:
-1. A list of created and modified files.
-2. An explanation of the interactive command parser.
-3. An explanation of how user commands become EnDat transactions.
-4. An explanation of persistent session state.
-5. An explanation of both BUSY corrections.
-6. An explanation of automatic parameter acknowledgement handling.
-7. Compilation and execution instructions.
-8. A complete list of available terminal commands.
-9. Actual regression and integration test results.
-10. Remaining limitations and simulation assumptions.
-Complete the implementation and verify the application through execution.
+The implementation must be understandable by an embedded systems student who needs to explain every operation.
+- Prefer straightforward C.
+- Use explicit loops and conditions.
+- Keep existing naming conventions.
+- Avoid excessive abstraction.
+- Avoid unnecessary structures.
+- Avoid excessive helper functions.
+- Avoid duplicated protocol logic.
+- Comment protocol-specific clock operations.
+- Keep the main communication sequence readable.
+16. Required final report
+After implementation, provide:
+1. A list of modified files and their responsibilities.
+2. An explanation of the new clock sequence.
+3. An explanation of start-bit detection.
+4. A clock-by-clock example of an EnDat 2.1 position request.
+5. A clock-by-clock example of an EnDat 2.2 position request with both additional information channels enabled.
+6. A table of expected and observed clock counts for all eight commands.
+7. Instructions for configuring encoder response delays.
+8. Instructions for enabling communication traces.
+9. Test results.
+10. Any remaining assumptions or differences from actual EnDat hardware.
+The success criterion is that the simulated communication reproduces the logical clock sequence of an EnDat transaction, including direction switching and variable response delays, while remaining independent of physical clock frequency.

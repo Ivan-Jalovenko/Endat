@@ -17,27 +17,26 @@ static endat_transport_t pack_request(const endat_packet_t *packet)
         .command = ENDAT_CMD_RESET,
         .tx_command = UINT32_MAX,
         .tx_supplement = UINT32_MAX,
-        .rx_response = UINT64_MAX,
-        .rx_add_info1 = UINT32_MAX,
-        .rx_add_info2 = UINT32_MAX,
         .tx_command_nbits = 32U,
         .tx_supplement_nbits = 32U,
-        .rx_response_nbits = 64U,
         .rx_expected_nbits = 64U,
         .add_info1_control = ENDAT_AI_ENABLE,
         .add_info2_control = ENDAT_AI_DISABLE,
-        .add_info1_present = true,
-        .add_info2_present = true
+        .rx = {
+            .response = UINT64_MAX, .response_nbits = 64U,
+            .add_info1 = UINT32_MAX, .add_info2 = UINT32_MAX,
+            .add_info1_present = true, .add_info2_present = true
+        }
     };
 
     assert(endat_pack(packet, &request) == ENDAT_OK);
     assert(request.command == packet->cmd.command);
     assert(request.tx_supplement == 0U && request.tx_supplement_nbits == 0U);
-    assert(request.rx_response == 0U && request.rx_response_nbits == 0U);
-    assert(request.rx_add_info1 == 0U && request.rx_add_info2 == 0U);
+    assert(request.rx.response == 0U && request.rx.response_nbits == 0U);
+    assert(request.rx.add_info1 == 0U && request.rx.add_info2 == 0U);
     assert(request.add_info1_control == ENDAT_AI_NO_CHANGE);
     assert(request.add_info2_control == ENDAT_AI_NO_CHANGE);
-    assert(!request.add_info1_present && !request.add_info2_present);
+    assert(!request.rx.add_info1_present && !request.rx.add_info2_present);
     return request;
 }
 
@@ -93,10 +92,10 @@ static endat_transport_t simulate_exchange(const endat_packet_t *packet,
     const char *sample = strchr(reply_samples, '1');
     assert(sample != NULL);
     for (; *sample != '\0'; ++sample) {
-        assert(exchange.rx_response_nbits < 64U);
+        assert(exchange.rx.response_nbits < 64U);
         assert(*sample == '0' || *sample == '1');
-        exchange.rx_response = (exchange.rx_response << 1U) | (*sample == '1' ? 1U : 0U);
-        ++exchange.rx_response_nbits;
+        exchange.rx.response = (exchange.rx.response << 1U) | (*sample == '1' ? 1U : 0U);
+        ++exchange.rx.response_nbits;
     }
     return exchange;
 }
@@ -114,8 +113,8 @@ static void test_position(void)
     /* Start=1, F1=1, ST=0x52345 then MT=0xC9A3 (each LSB-first), CRC=7. */
     endat_transport_t response = simulate_exchange(
         &packet, "000111", "00" "111010001011000100101110001011001001100111");
-    assert(response.rx_response_nbits == 42U);
-    assert(response.rx_response == UINT64_C(0x3A2C4B8B267));
+    assert(response.rx.response_nbits == 42U);
+    assert(response.rx.response == UINT64_C(0x3A2C4B8B267));
     assert(endat_unpack(&packet, &response) == ENDAT_OK);
     assert(packet.pos_present && !packet.parameter_present);
     assert(!packet.add_info1_present && !packet.add_info2_present);
@@ -128,18 +127,18 @@ static void test_position(void)
     assert(packet.cmd.mrs_or_adr == 0xA1U && packet.cmd.param == 0x55AAU);
 
     /* Change F1 only and supply its corresponding CRC (0x14). */
-    response.rx_response = UINT64_C(0x2A2C4B8B274);
+    response.rx.response = UINT64_C(0x2A2C4B8B274);
     assert(endat_unpack(&packet, &response) == ENDAT_OK);
     assert(!packet.pos.err_flag1 && packet.pos.crc == 0x14U);
 
-    response.rx_response ^= 1U;
+    response.rx.response ^= 1U;
     assert(endat_unpack(&packet, &response) == ENDAT_ERR_CRC_MISMATCH);
     assert(!packet.pos_present && packet.pos.crc == 0x14U);
-    response.rx_response &= ~(UINT64_C(1) << 41U);
+    response.rx.response &= ~(UINT64_C(1) << 41U);
     assert(endat_unpack(&packet, &response) == ENDAT_ERR_INVALID_START_BIT);
-    response.rx_response_nbits = 41U;
+    response.rx.response_nbits = 41U;
     assert(endat_unpack(&packet, &response) == ENDAT_ERR_INVALID_LENGTH);
-    response.rx_response_nbits = 43U;
+    response.rx.response_nbits = 43U;
     assert(endat_unpack(&packet, &response) == ENDAT_ERR_INVALID_LENGTH);
     response.command = ENDAT_CMD_TX_PARAMETERS;
     assert(endat_unpack(&packet, &response) == ENDAT_ERR_INVALID_ARGUMENT);
@@ -163,8 +162,8 @@ static void test_memory_selection(void)
     endat_transport_t response = simulate_exchange(
         &packet, "001110" "10100001" "0000000000000000",
         "00" "110100001110111101010110111110");
-    assert(response.rx_response_nbits == 30U);
-    assert(response.rx_response == UINT64_C(0x343BD5BE));
+    assert(response.rx.response_nbits == 30U);
+    assert(response.rx.response == UINT64_C(0x343BD5BE));
     assert(endat_unpack(&packet, &response) == ENDAT_OK);
     assert(!packet.pos_present && !packet.parameter_present);
     assert(!packet.add_info1_present && !packet.add_info2_present);
@@ -174,7 +173,7 @@ static void test_memory_selection(void)
     assert(packet.cmd.mrs_or_adr == 0xA1U && packet.cmd.param == 0xFFFFU);
 
     /* Valid CRC for the wrong MRS, 0xA0. */
-    response.rx_response = UINT64_C(0x341BD5A8);
+    response.rx.response = UINT64_C(0x341BD5A8);
     assert(endat_unpack(&packet, &response) == ENDAT_ERR_ACK_MISMATCH);
 }
 
@@ -190,8 +189,8 @@ static void test_parameter_write(void)
     endat_transport_t response = simulate_exchange(
         &packet, "011100" "10010110" "1010101111001101",
         "00" "110010110101010111100110100011");
-    assert(response.rx_response_nbits == 30U);
-    assert(response.rx_response == UINT64_C(0x32D579A3));
+    assert(response.rx.response_nbits == 30U);
+    assert(response.rx.response == UINT64_C(0x32D579A3));
     assert(endat_unpack(&packet, &response) == ENDAT_OK);
     assert(packet.parameter_present && !packet.pos_present);
     assert(!packet.add_info1_present && !packet.add_info2_present);
@@ -201,12 +200,12 @@ static void test_parameter_write(void)
     assert(packet.cmd.mrs_or_adr == 0x96U && packet.cmd.param == 0xABCDU);
 
     /* Valid CRC for the wrong address, 0x97. */
-    response.rx_response = UINT64_C(0x32F579B5);
+    response.rx.response = UINT64_C(0x32F579B5);
     assert(endat_unpack(&packet, &response) == ENDAT_ERR_ACK_MISMATCH);
     assert(!packet.parameter_present);
 
     /* Valid CRC for the wrong value, 0xABCC. */
-    response.rx_response = UINT64_C(0x32D57988);
+    response.rx.response = UINT64_C(0x32D57988);
     assert(endat_unpack(&packet, &response) == ENDAT_ERR_ACK_MISMATCH);
     assert(packet.parameter.value == 0xABCDU);
     assert(packet.cmd.mrs_or_adr == 0x96U && packet.cmd.param == 0xABCDU);
@@ -225,8 +224,8 @@ static void test_parameter_read(void)
     endat_transport_t response = simulate_exchange(
         &packet, "100011" "00001101" "0000000000000000",
         "00" "100001101110000110101101000100");
-    assert(response.rx_response_nbits == 30U);
-    assert(response.rx_response == UINT64_C(0x21B86B44));
+    assert(response.rx.response_nbits == 30U);
+    assert(response.rx.response == UINT64_C(0x21B86B44));
     assert(endat_unpack(&packet, &response) == ENDAT_OK);
     assert(packet.parameter_present && packet.parameter.address == 0x0DU);
     assert(!packet.pos_present && !packet.add_info1_present && !packet.add_info2_present);
@@ -237,12 +236,12 @@ static void test_parameter_read(void)
     assert(packet.cmd.command == ENDAT_CMD_TX_PARAMETERS);
     assert(packet.cmd.mrs_or_adr == 0x0DU && packet.cmd.param == 0U);
 
-    response.rx_response ^= 0x20U;
+    response.rx.response ^= 0x20U;
     assert(endat_unpack(&packet, &response) == ENDAT_ERR_CRC_MISMATCH);
     assert(!packet.parameter_present);
-    response.rx_response = UINT64_C(0x21D86B55);
+    response.rx.response = UINT64_C(0x21D86B55);
     assert(endat_unpack(&packet, &response) == ENDAT_ERR_ACK_MISMATCH);
-    response.rx_response_nbits = 29U;
+    response.rx.response_nbits = 29U;
     assert(endat_unpack(&packet, &response) == ENDAT_ERR_INVALID_LENGTH);
 }
 
@@ -300,9 +299,9 @@ static void test_position_boundaries(void)
     };
     endat_packet_t packet = {.cmd.command = ENDAT_CMD_TX_POSITION};
     endat_transport_t exchange = pack_request(&packet);
-    exchange.rx_response_nbits = 42U;
+    exchange.rx.response_nbits = 42U;
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
-        exchange.rx_response = cases[i].frame;
+        exchange.rx.response = cases[i].frame;
         assert(endat_unpack(&packet, &exchange) == ENDAT_OK);
         assert(packet.pos_present && packet.pos.err_flag1 == cases[i].f1);
         assert(packet.pos.pos_one_revol == cases[i].single_turn);
@@ -315,8 +314,8 @@ static void test_parameter_boundaries(void)
     endat_packet_t packet = {.cmd = {ENDAT_CMD_RX_PARAMETERS, 0, 0}};
     endat_transport_t exchange = pack_request(&packet);
     assert(exchange.tx_command == UINT32_C(0x1C000000));
-    exchange.rx_response = UINT64_C(0x20000018);
-    exchange.rx_response_nbits = 30U;
+    exchange.rx.response = UINT64_C(0x20000018);
+    exchange.rx.response_nbits = 30U;
     assert(endat_unpack(&packet, &exchange) == ENDAT_OK);
     assert(packet.parameter_present && packet.parameter.value == 0U);
     assert(packet.parameter.address == 0U);
@@ -324,10 +323,10 @@ static void test_parameter_boundaries(void)
     /* Reuse the same objects for a read, ignoring the old write value. */
     packet.cmd = (endat_device_frame_t){ENDAT_CMD_TX_PARAMETERS, 0xFFU, 0x1234U};
     assert(endat_pack(&packet, &exchange) == ENDAT_OK);
-    assert(exchange.rx_response_nbits == 0U && exchange.rx_response == 0U);
+    assert(exchange.rx.response_nbits == 0U && exchange.rx.response == 0U);
     assert(exchange.tx_command == UINT32_C(0x23FF0000));
-    exchange.rx_response = UINT64_C(0x3FFFFFF2);
-    exchange.rx_response_nbits = 30U;
+    exchange.rx.response = UINT64_C(0x3FFFFFF2);
+    exchange.rx.response_nbits = 30U;
     assert(endat_unpack(&packet, &exchange) == ENDAT_OK);
     assert(packet.parameter_present && packet.parameter.address == 0xFFU);
     assert(packet.parameter.value == UINT16_MAX);
@@ -373,22 +372,22 @@ static void test_invalid_replies(void)
         endat_packet_t packet = {.cmd = cases[i].request};
         endat_transport_t exchange = pack_request(&packet);
         const uint16_t width = cases[i].width;
-        exchange.rx_response_nbits = width;
+        exchange.rx.response_nbits = width;
         for (unsigned bit = 0; bit < width; ++bit) {
             /* A good reply followed by a bad one must invalidate old results. */
-            exchange.rx_response = cases[i].frame;
+            exchange.rx.response = cases[i].frame;
             assert(endat_unpack(&packet, &exchange) == ENDAT_OK);
-            exchange.rx_response ^= UINT64_C(1) << bit;
+            exchange.rx.response ^= UINT64_C(1) << bit;
             endat_status_e expected = bit + 1U == width
                 ? ENDAT_ERR_INVALID_START_BIT : ENDAT_ERR_CRC_MISMATCH;
             assert(endat_unpack(&packet, &exchange) == expected);
             assert(!packet.pos_present && !packet.parameter_present);
         }
 
-        exchange.rx_response = cases[i].frame;
+        exchange.rx.response = cases[i].frame;
         const uint16_t bad_lengths[] = {0, 1, width - 1, width + 1, 64, 65, UINT16_MAX};
         for (size_t j = 0; j < sizeof bad_lengths / sizeof bad_lengths[0]; ++j) {
-            exchange.rx_response_nbits = bad_lengths[j];
+            exchange.rx.response_nbits = bad_lengths[j];
             assert(endat_unpack(&packet, &exchange) == ENDAT_ERR_INVALID_LENGTH);
         }
     }
@@ -401,27 +400,27 @@ static void test_position_22_and_ai(void)
     assert(endat_pack(&packet, &exchange) == ENDAT_OK);
     assert(exchange.tx_command == 0x38U && exchange.tx_command_nbits == 6U);
     assert(exchange.rx_expected_nbits == 43U && exchange.tx_supplement_nbits == 0U);
-    exchange.rx_response_nbits = 43U;
-    exchange.rx_response = UINT64_C(0x50000000007);
+    exchange.rx.response_nbits = 43U;
+    exchange.rx.response = UINT64_C(0x50000000007);
     assert(endat_unpack(&packet, &exchange) == ENDAT_OK);
     assert(packet.pos_present && !packet.pos.err_flag1 && !packet.pos.err_flag2);
     assert(packet.pos.pos_one_revol == 0U && packet.pos.rev_counter == 0U);
-    exchange.rx_response = UINT64_C(0x40000000014);
+    exchange.rx.response = UINT64_C(0x40000000014);
     assert(endat_unpack(&packet, &exchange) == ENDAT_OK);
     assert(!packet.pos.err_flag1 && packet.pos.err_flag2);
-    exchange.rx_response = UINT64_C(0x7000000000A);
+    exchange.rx.response = UINT64_C(0x7000000000A);
     assert(endat_unpack(&packet, &exchange) == ENDAT_OK);
     assert(packet.pos.err_flag1 && !packet.pos.err_flag2);
-    exchange.rx_response = UINT64_C(0x6FFFFFFFFF1);
+    exchange.rx.response = UINT64_C(0x6FFFFFFFFF1);
     assert(endat_unpack(&packet, &exchange) == ENDAT_OK);
     assert(packet.pos.err_flag1 && packet.pos.err_flag2);
     assert(packet.pos.pos_one_revol == 524287U && packet.pos.rev_counter == 65535U);
 
-    exchange.rx_add_info1 = UINT32_C(0x14224685);
-    exchange.rx_add_info2 = UINT32_C(0x0A2ACF0B);
-    exchange.rx_add_info1_nbits = exchange.rx_add_info2_nbits = 30U;
-    exchange.add_info1_expected = exchange.add_info1_present = true;
-    exchange.add_info2_expected = exchange.add_info2_present = true;
+    exchange.rx.add_info1 = UINT32_C(0x14224685);
+    exchange.rx.add_info2 = UINT32_C(0x0A2ACF0B);
+    exchange.rx.add_info1_nbits = exchange.rx.add_info2_nbits = 30U;
+    exchange.rx.add_info1_expected = exchange.rx.add_info1_present = true;
+    exchange.rx.add_info2_expected = exchange.rx.add_info2_present = true;
     assert(endat_unpack(&packet, &exchange) == ENDAT_OK);
     assert(packet.add_info1_present && packet.add_info2_present);
     assert(packet.add_info1.wrn && !packet.add_info1.rm && packet.add_info1.busy);
@@ -431,24 +430,24 @@ static void test_position_22_and_ai(void)
     assert(packet.add_info2.info == 17U && packet.add_info2.adr_or_data == 0x56U);
     assert(packet.add_info2.data == 0x78U && packet.add_info2.crc == 11U);
 
-    exchange.rx_add_info2 = UINT32_C(0x14224685);
+    exchange.rx.add_info2 = UINT32_C(0x14224685);
     assert(endat_unpack(&packet, &exchange) == ENDAT_ERR_PHASE);
-    exchange.rx_add_info2 = UINT32_C(0x0A2ACF0B);
-    exchange.rx_response ^= 1U;
+    exchange.rx.add_info2 = UINT32_C(0x0A2ACF0B);
+    exchange.rx.response ^= 1U;
     assert(endat_unpack(&packet, &exchange) == ENDAT_ERR_CRC_MISMATCH);
     assert(!packet.pos_present && !packet.add_info1_present && !packet.add_info2_present);
-    exchange.rx_response ^= 1U;
-    exchange.rx_add_info1 ^= 1U;
+    exchange.rx.response ^= 1U;
+    exchange.rx.add_info1 ^= 1U;
     assert(endat_unpack(&packet, &exchange) == ENDAT_ERR_AI1_CRC_MISMATCH);
-    exchange.rx_add_info1 ^= 1U;
-    exchange.rx_add_info2 ^= 1U;
+    exchange.rx.add_info1 ^= 1U;
+    exchange.rx.add_info2 ^= 1U;
     assert(endat_unpack(&packet, &exchange) == ENDAT_ERR_AI2_CRC_MISMATCH);
-    exchange.rx_add_info2 ^= 1U;
-    exchange.rx_add_info2 |= UINT32_C(1) << 29U;
+    exchange.rx.add_info2 ^= 1U;
+    exchange.rx.add_info2 |= UINT32_C(1) << 29U;
     assert(endat_unpack(&packet, &exchange) == ENDAT_ERR_AI_LEADING_BIT);
-    exchange.rx_add_info2_nbits = 29U;
+    exchange.rx.add_info2_nbits = 29U;
     assert(endat_unpack(&packet, &exchange) == ENDAT_ERR_AI_LENGTH);
-    exchange.rx_response_nbits = 42U;
+    exchange.rx.response_nbits = 42U;
     assert(endat_unpack(&packet, &exchange) == ENDAT_ERR_INVALID_LENGTH);
 }
 
@@ -461,7 +460,7 @@ static void test_supplements(void)
     assert(exchange.tx_supplement == 0x150U && exchange.tx_supplement_nbits == 9U);
     assert(exchange.add_info1_control == ENDAT_AI_NO_CHANGE);
     assert(exchange.add_info2_control == ENDAT_AI_ENABLE);
-    assert(!exchange.add_info2_expected && exchange.rx_expected_nbits == 43U);
+    assert(!exchange.rx.add_info2_expected && exchange.rx_expected_nbits == 43U);
     packet.cmd.mrs_or_adr = 0x4FU;
     assert(endat_pack(&packet, &exchange) == ENDAT_OK);
     assert(exchange.add_info1_control == ENDAT_AI_DISABLE && exchange.tx_supplement == 0x14FU);

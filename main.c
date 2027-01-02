@@ -1,6 +1,7 @@
 #include "cli.h"
 #include "simulation.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,8 +25,21 @@ int main(int argc, char **argv)
             options.quiet = false;
         } else if (strcmp(argv[i], "--step") == 0) {
             options.manual_step = true;
+        } else if (strcmp(argv[i], "--no-start") == 0) {
+            options.suppress_start = true;
+        } else if (strcmp(argv[i], "--response-delay") == 0 && i + 1 < argc) {
+            const char *value = argv[++i];
+            char *end;
+            errno = 0;
+            unsigned long delay = strtoul(value, &end, 10);
+            if (*value < '0' || *value > '9' || *end != '\0' ||
+                errno == ERANGE || delay > UINT16_MAX) {
+                fputs("Response delay must be an integer from 0 to 65535.\n", stderr);
+                return EXIT_FAILURE;
+            }
+            options.response_delay_clocks = (uint16_t)delay;
         } else {
-            fprintf(stderr, "Usage: %s [--quiet|--trace] [--step]\n", argv[0]);
+            fprintf(stderr, "Usage: %s [--quiet|--trace] [--step] [--response-delay N] [--no-start]\n", argv[0]);
             return EXIT_FAILURE;
         }
     }
